@@ -143,6 +143,32 @@ def test_corpus_store_persists_evidence_and_idempotent_accepted_artwork(tmp_path
     assert len(decisions) == 1
     assert len(routes) == 1
     assert routes[0]["artwork_id"] == artwork[0]["artwork_id"]
+    assert store.completed_source_keys(candidate.author_did) == {
+        (candidate.candidate_id, candidate.post_cid),
+    }
+    with connect(app_config.database_path) as conn:
+        conn.execute("UPDATE artwork_filter_routes SET status = 'error'")
+        conn.commit()
+    assert store.completed_source_keys(candidate.author_did) == set()
+
+
+def test_completed_sources_preserve_post_versions_and_retry_errors(tmp_path):
+    app = _app_config(tmp_path)
+    config = load_artwork_filter_config()
+    store = ArtworkFilterCorpusStore(app, config)
+    candidates = [_candidate(f"settled-{index}") for index in range(3)]
+    decisions = [FilterDecision.REJECT, FilterDecision.REVIEW, FilterDecision.ERROR]
+    results = []
+    for candidate, decision in zip(candidates, decisions):
+        candidate.post_cid = "original-version"
+        result = _result(candidate.candidate_id, decision, decision.value)
+        result.config_hash = config.config_hash
+        results.append(result)
+    store.persist_batch(candidates, results, [])
+    keys = store.completed_source_keys(candidates[0].author_did)
+    assert keys == {("settled-0", "original-version"), ("settled-1", "original-version")}
+    assert ("settled-0", "edited-version") not in keys
+    assert store.completed_source_keys("did:plc:other") == set()
 
 
 def test_corpus_store_invalidates_embedding_when_existing_artwork_changes(tmp_path):

@@ -28,6 +28,41 @@ class ArtworkFilterCorpusStore:
         self.app_config = app_config
         self.filter_config = filter_config
 
+    def completed_source_keys(self, actor: str) -> set[tuple[str, str | None]]:
+        """Skip settled media versions, but retry errors and failed ACCEPT imports."""
+        if not self.app_config.database_path.exists():
+            return set()
+        with connect(self.app_config.database_path) as conn:
+            init_db(conn)
+            rows = conn.execute(
+                """
+                SELECT d.candidate_id, d.candidate_json, d.decision,
+                       r.status, a.processed_path
+                  FROM artwork_filter_decisions d
+                  LEFT JOIN artwork_filter_routes r ON r.decision_key = d.decision_key
+                  LEFT JOIN artworks a ON a.artwork_id = r.artwork_id
+                 WHERE (d.author_did = ? OR json_extract(d.candidate_json, '$.author_handle') = ?)
+                   AND d.config_hash = ?
+                 ORDER BY d.processed_at DESC
+                """,
+                (actor, actor, self.filter_config.config_hash),
+            ).fetchall()
+        seen: set[tuple[str, str | None]] = set()
+        complete: set[tuple[str, str | None]] = set()
+        for row in rows:
+            candidate = json.loads(row["candidate_json"])
+            key = (row["candidate_id"], candidate.get("post_cid"))
+            if key in seen:
+                continue
+            seen.add(key)
+            if row["decision"] in {"reject", "review"}:
+                complete.add(key)
+            elif row["decision"] == "accept" and row["status"] in {"stored", "duplicate"}:
+                path = row["processed_path"]
+                if path and (self.app_config.root_dir / path).is_file():
+                    complete.add(key)
+        return complete
+
     def persist_batch(
         self,
         candidates: list[ImageCandidate],
@@ -90,6 +125,26 @@ class ArtworkFilterCorpusStore:
         except sqlite3.DatabaseError as exc:
             raise PersistenceError(f"could not persist artwork-filter batch: {exc}") from exc
         return summary
+
+    def allowed_candidates(self, candidates: list[ImageCandidate]) -> list[ImageCandidate]:
+        """Keep durable local opt-outs ahead of thumbnail and full-size downloads."""
+        if not self.app_config.database_path.exists():
+            return candidates
+        with connect(self.app_config.database_path) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE name = 'corpus_exclusions'").fetchone() is None:
+                return candidates
+            exclusions = {(row[0], row[1]) for row in conn.execute(
+                "SELECT subject_type, subject_key FROM corpus_exclusions"
+            )}
+        return [candidate for candidate in candidates if not exclusions.intersection({
+            ("creator", candidate.author_did),
+            ("creator", bluesky_artist_id(candidate)),
+            ("post", candidate.post_uri),
+            ("media", candidate.candidate_id),
+            ("media", f"art_{sha256_bytes(f'bluesky|{candidate.candidate_id}'.encode())[:32]}"),
+            ("source", candidate.source),
+            ("blob_hash", candidate.blob_cid),
+        })]
 
     def _insert_decision(
         self,

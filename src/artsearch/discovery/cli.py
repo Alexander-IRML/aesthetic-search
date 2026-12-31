@@ -50,6 +50,7 @@ from artsearch.discovery.repository import DiscoveryRepository
 from artsearch.ingest.config import load_config
 from artsearch.postgres.database import PostgresConfigurationError, build_engine
 from artsearch.production.config import load_production_config
+from artsearch.progress import ProgressReporter, WorkPaused
 
 
 DEFAULT_DISCOVERY_CONFIG = "configs/discovery.default.toml"
@@ -65,6 +66,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     try:
         payload = _execute(args)
+    except WorkPaused:
+        print(json.dumps({"paused": True}))
+        return 75
     except (
         ArtworkFilterError,
         BlueskyAPIError,
@@ -143,6 +147,9 @@ async def _run_campaign(
     args: argparse.Namespace,
     repository: DiscoveryRepository,
 ) -> dict[str, Any]:
+    reporter = ProgressReporter(getattr(args, "progress_path", None), getattr(args, "pause_file", None))
+    reporter.emit("starting", "Preparing a bounded discovery campaign.")
+    reporter.checkpoint()
     discovery = override_discovery_limits(
         load_discovery_config(args.discovery_config),
         creator_budget=args.creator_budget,
@@ -150,6 +157,7 @@ async def _run_campaign(
         max_tasks=args.max_tasks,
         max_depth=args.max_depth,
         request_budget=args.request_budget,
+        task_lease_seconds=getattr(args, "task_lease_seconds", None),
     )
     bluesky = load_bluesky_config(args.bluesky_config)
     filter_config = load_artwork_filter_config(args.filter_config)
@@ -170,6 +178,7 @@ async def _run_campaign(
         prompt_config=args.prompt_config,
         decision_store=decision_store,
         deterministic_only=args.deterministic_only,
+        progress=reporter,
     )
     router = CorpusRouter(
         filter_config,
@@ -182,6 +191,8 @@ async def _run_campaign(
         router,
         corpus_store,
         candidate_store=candidate_store,
+        progress=reporter,
+        cooperative_pause=True,
     )
     campaign_name = args.campaign_name or (
         "discovery-" + datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
@@ -189,7 +200,7 @@ async def _run_campaign(
     completed = False
     request_budget = BlueskyRequestBudget(discovery.crawl.max_api_requests_per_run)
     try:
-        async with BlueskyClient(bluesky, request_budget=request_budget) as client:
+        async with BlueskyClient(bluesky, request_budget=request_budget, progress=reporter) as client:
             sources = _initial_sources(args, discovery, client)
             if not sources:
                 raise ValueError("no discovery sources are enabled or configured")
@@ -206,11 +217,17 @@ async def _run_campaign(
                 ),
                 request_budget=request_budget,
                 worker_id=args.worker_id,
+                progress=reporter,
+                expansion_seed_dids=(
+                    set(read_actor_roster(args.actors_file) if args.actors_file else ()) | set(args.seed)
+                    if args.seed_neighborhood_only else None
+                ),
             )
             summary = await coordinator.run(campaign_name, sources)
         candidate_store.commit(allow_empty=True)
         decision_store.commit(allow_empty=True)
         completed = True
+        reporter.emit("job_completed", "Discovery campaign checkpointed.")
         return {
             **summary.to_dict(),
             "has_errors": summary.has_errors,
@@ -219,6 +236,11 @@ async def _run_campaign(
             "discovery_config_version": discovery.version,
             "discovery_config_hash": discovery.config_hash,
         }
+    except WorkPaused:
+        candidate_store.commit(allow_empty=True)
+        decision_store.commit(allow_empty=True)
+        completed = True
+        raise
     finally:
         if not completed:
             candidate_store.abort()
@@ -246,6 +268,7 @@ def _initial_sources(
                 oracle=ManualSeedOracle(seeds, source_ref=source_ref),
                 request=DiscoveryRequest(
                     limit=min(len(seeds), config.crawl.daily_creator_budget),
+                    depth=getattr(args, "seed_depth", 0),
                 ),
                 name="manual-seeds",
                 expand_without_sampling=bool(args.trusted_seeds),
@@ -312,6 +335,14 @@ def _build_parser() -> argparse.ArgumentParser:
     run.add_argument("--app-config", default=DEFAULT_APP_CONFIG)
     run.add_argument("--actors-file")
     run.add_argument("--seed", action="append", default=[])
+    run.add_argument("--progress-path", type=Path)
+    run.add_argument("--pause-file", type=Path)
+    run.add_argument("--task-lease-seconds", type=_positive_int)
+    run.add_argument("--seed-depth", type=_nonnegative_int, default=0)
+    run.add_argument(
+        "--seed-neighborhood-only", action="store_true",
+        help="Expand only the supplied seed DIDs while continuing queued media qualification.",
+    )
     run.add_argument("--campaign-name")
     run.add_argument("--worker-id", default="artsearch-discovery-cli")
     run.add_argument("--creator-budget", type=_positive_int)

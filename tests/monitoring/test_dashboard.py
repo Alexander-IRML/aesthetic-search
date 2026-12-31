@@ -38,6 +38,9 @@ from artsearch.monitoring.snapshot import MonitoringInputs, build_monitoring_sna
 from artsearch.retrieval.evaluation import RetrievalJudgment
 from artsearch.retrieval.evaluation import load_retrieval_judgments
 from artsearch.retrieval.search import RetrievalMode
+from artsearch.retrieval.corpus import eligible_corpus_fingerprint
+from artsearch.retrieval.qdrant import model_bundle_version
+from artsearch.production.config import load_production_config
 
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -52,6 +55,7 @@ def monitoring_inputs(tmp_path: Path) -> MonitoringInputs:
     config_dir.mkdir(parents=True)
     configs_dir.mkdir()
     data_dir.mkdir()
+    (configs_dir / "discovery.default.toml").write_text('version = "test"\n', encoding="utf-8")
 
     app_config = config_dir / "config.yaml"
     app_config.write_text(
@@ -222,9 +226,19 @@ maximum_top_artist_share = 0.90
         encoding="utf-8",
     )
     ann_evaluation = data_dir / "ann-evaluation.json"
+    qdrant = load_production_config(production_config).qdrant
+    with connect(app.database_path) as connection:
+        fingerprint = eligible_corpus_fingerprint(
+            connection, app.models, require_sfw=True, require_bluesky_accept=True,
+            clip_dimension=2, csd_dimension=3, state_collection=None,
+        )
     ann_evaluation.write_text(
         json.dumps(
             {
+                "collection_name": qdrant.collection_name,
+                "model_bundle_version": model_bundle_version(app.models, qdrant),
+                "corpus_fingerprint": fingerprint,
+                "evaluated_at": datetime.now(timezone.utc).isoformat(),
                 "metrics": [
                     {
                         "vector_name": "clip_subject",
@@ -458,6 +472,16 @@ def test_dashboard_server_exposes_ui_snapshot_and_health(
     assert health["status"] == "critical"
 
 
+def test_old_index_report_is_not_presented_as_current_recall(monitoring_inputs):
+    path = monitoring_inputs.ann_evaluation_path
+    report = json.loads(path.read_text(encoding="utf-8"))
+    report["collection_name"] = "retired_collection"
+    path.write_text(json.dumps(report), encoding="utf-8")
+    snapshot = build_monitoring_snapshot(monitoring_inputs)
+    assert snapshot["monitoring"]["evidence_coverage"]["ann_quality"] is False
+    assert snapshot["product"]["recall_at_100"]["measured"] is False
+
+
 def test_dashboard_creator_review_api_is_token_protected(
     monitoring_inputs: MonitoringInputs,
     monkeypatch: pytest.MonkeyPatch,
@@ -600,6 +624,11 @@ def test_dashboard_review_api_persists_filter_and_retrieval_feedback(
         assert graph["counts"]["corpus_artists"] == 1
         assert graph["posts"][0][1].startswith("p:")
         assert job["active"] is False
+        paused = _review_post(base, "/api/control/pause", token, {})
+        assert paused["loop"]["state"] == "paused"
+        with pytest.raises(HTTPError) as unauthorized_control:
+            _review_post(base, "/api/control/resume", "wrong-token", {})
+        assert unauthorized_control.value.code == 403
         assert response.headers["Content-Type"] == "image/jpeg"
         assert media.startswith(b"\xff\xd8")
 
@@ -705,11 +734,12 @@ def test_dashboard_html_is_self_contained() -> None:
     assert "Corpus discovery control plane" in html
     assert "Duplicate creator IDs" in html
     assert "25-account cap" in html
-    assert "Pull missing posts" in html
-    assert "Expand similar accounts" in html
+    assert "Continuous corpus curation" in html
+    assert 'data-curation-action="resume"' in html
+    assert 'data-curation-action="pause"' in html
     assert 'id="corpus-graph"' in html
-    assert "/api/control/refresh" in html
-    assert "/api/control/expand" in html
+    assert "/api/control/resume" in html
+    assert "/api/control/pause" in html
     assert "Creator discovery" in html
     assert "/api/review/discovery-decision" in html
     assert 'data-operator-action="run-intake"' in html
@@ -717,6 +747,67 @@ def test_dashboard_html_is_self_contained() -> None:
     assert "reviewSummary?.conceal_media === false" in html
     assert 'src="http' not in html
     assert 'href="http' not in html
+
+
+def test_detached_status_preserves_legacy_job_without_hiding_worker_startup(
+    monitoring_inputs: MonitoringInputs,
+) -> None:
+    from datetime import datetime, timezone
+    from uuid import uuid4
+
+    service = CorpusControlService(
+        app_config_path=monitoring_inputs.app_config_path,
+        filter_config_path=monitoring_inputs.filter_config_path,
+        prompt_config_path=monitoring_inputs.prompt_config_path,
+        production_config_path=monitoring_inputs.production_config_path,
+    )
+    job_id, directory = service._new_job("refresh")
+    service._write_job(directory, {
+        "job_id": job_id, "kind": "refresh", "state": "succeeded",
+        "created_at": datetime.now(timezone.utc).isoformat(), "message": "Completed",
+    })
+    assert service.status()["job"]["job_id"] == job_id
+    service.detached.store.command("resume", str(uuid4()), worker_present=False)
+    assert service.status()["loop"]["state"] == "starting"
+    assert service.status()["active"]
+
+
+def test_corpus_learning_http_is_authenticated_append_only_and_local(
+    monitoring_inputs: MonitoringInputs,
+) -> None:
+    from uuid import uuid4
+
+    server = create_monitoring_server(monitoring_inputs, port=0)
+    learner = server.corpus_control.learning()
+    _, key = learner.choose([{"actor": "did:plc:fixture", "kind": "expand"}],
+                            {"nodes": [{"actor": "did:plc:fixture"}]}, {})
+    learner.finish(key, {"samples": [{"candidate_id": "gate-1", "decision": "accept"}]}, "completed")
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_address[1]}"
+    try:
+        with pytest.raises(HTTPError) as unauthorized:
+            _review_get(base, "/api/control/learning", "wrong-token")
+        assert unauthorized.value.code == 403
+        before = _review_get(base, "/api/control/learning", server.review_token)
+        assert before["mode"] == "shadow"
+        assert before["counts"]["decisions"] == 1
+        payload = {"event_id": str(uuid4()), "decision_id": key, "judgment": "useful", "note": "Adds useful variety."}
+        assert _review_post(base, "/api/control/learning/feedback", server.review_token, payload)["appended"]
+        assert not _review_post(base, "/api/control/learning/feedback", server.review_token, payload)["appended"]
+        with pytest.raises(HTTPError) as invalid:
+            _review_post(base, "/api/control/learning/feedback", server.review_token, {**payload, "judgment": "great"})
+        assert invalid.value.code == 400
+        details = _review_get(base, "/api/control/learning/decision", server.review_token, id=key)
+        assert details["selection_probability"] == 1
+        result = _review_post(base, "/api/control/learning/train", server.review_token, {})
+        assert result["status"] == "needs_feedback"
+        assert not server.corpus_control.status()["active"]
+        assert learner.store.counts()["feedback"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=3)
 
 
 def test_corpus_control_builds_compact_graph_and_bounded_refresh_job(
@@ -848,6 +939,73 @@ def test_corpus_control_allows_only_one_active_background_job(
     assert service.wait_for_idle()
 
 
+def test_continuous_control_runs_depth_preserving_expansion_then_latest_five_refresh(
+    monitoring_inputs: MonitoringInputs,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from artsearch.discovery.config import CurationLoopConfig
+    from artsearch.discovery.learning.config import LearningConfig
+    from artsearch.discovery.learning.service import AcquisitionLearner
+
+    commands = []
+    inventory = {
+        "discovered_total": 0,
+        "nodes": [{"actor": "did:plc:seed", "eligible": True, "depth": 4, "expanded_at": None}],
+        "artists": ["did:plc:seed"],
+    }
+
+    def runner(command, cwd, stdout_path, stderr_path):
+        commands.append(list(command))
+        decisions = Path(command[command.index("--decisions-output") + 1])
+        decisions.write_text("".join(json.dumps({
+            "candidate_id": f"candidate-{i}", "predicted_class": "comic",
+            "decision": "reject" if i % 3 == 0 else "accept",
+        }) + "\n" for i in range(30)), encoding="utf-8")
+        Path(command[command.index("--progress-path") + 1]).write_text(
+            json.dumps({"counters": {"api_requests": 4, "imported": 1}}), encoding="utf-8",
+        )
+        if "--seed" in command:
+            inventory["discovered_total"] = 100
+        else:
+            service.pause()
+        stdout_path.write_text('{"imported":1}\n', encoding="utf-8")
+        stderr_path.write_text("", encoding="utf-8")
+        return 0
+
+    service = CorpusControlService(
+        app_config_path=monitoring_inputs.app_config_path,
+        filter_config_path=monitoring_inputs.filter_config_path,
+        prompt_config_path=monitoring_inputs.prompt_config_path,
+        production_config_path=monitoring_inputs.production_config_path,
+        command_runner=runner,
+    )
+    monkeypatch.setattr(service.loop, "inventory", lambda: inventory)
+    monkeypatch.setattr(service.loop, "config", lambda: CurationLoopConfig(cycle_delay_seconds=1))
+    service.loop.learning = AcquisitionLearner(service.control_root / "learning", LearningConfig())
+    service.resume()
+    assert service.wait_for_idle(5)
+    assert len(commands) == 2
+    assert commands[0][commands[0].index("--seed-depth") + 1] == "4"
+    assert commands[0][commands[0].index("--max-depth") + 1] == "5"
+    assert "--seed-neighborhood-only" in commands[0]
+    assert commands[1][commands[1].index("--latest-posts") + 1] == "5"
+    assert "--max-candidates" not in commands[1]
+    assert "--resume" not in commands[1]
+    assert service.status()["loop"]["state"] == "paused"
+    recorded = service.loop.learning.store.recent()
+    assert len(recorded) == 2
+    for decision in recorded:
+        assert decision["mode"] == "shadow"
+        assert decision["status"] == "completed"
+        outcome = decision["outcome"]
+        assert outcome["sample_population_size"] == 20
+        assert len(outcome["samples"]) == 8
+        assert all(item["decision"] == "accept" for item in outcome["samples"])
+        assert outcome["counters"] == {"api_requests": 4, "imported": 1}
+        assert (service.jobs_root / outcome["job_id"] / "decisions.jsonl").is_file()
+        assert outcome["duration_seconds"] >= 0
+
+
 def test_freedesktop_launcher_runs_installed_project_command(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -879,6 +1037,214 @@ def test_windows_launcher_uses_native_wsl_working_directory(tmp_path: Path) -> N
     assert "bash -lc" not in content
     assert "Starting ArtSearch Model Operations" in content
     assert "could not start" in content
+
+
+def test_curation_controls_in_real_browser(monitoring_inputs: MonitoringInputs, tmp_path: Path) -> None:
+    """Opt-in browser check with all endpoints mocked; never starts real collection."""
+    if os.environ.get("ARTSEARCH_BROWSER_TESTS") != "1":
+        pytest.skip("Set ARTSEARCH_BROWSER_TESTS=1 with Playwright/Chromium installed")
+    import asyncio
+    from urllib.parse import urlparse
+    from uuid import UUID
+
+    browser_api = pytest.importorskip("playwright.async_api")
+    snapshot = build_monitoring_snapshot(monitoring_inputs)
+
+    async def check() -> None:
+        status = {"active": False, "revision": 1, "loop": {"state": "paused"}}
+        requests = []
+        disconnected = False
+        errors = []
+
+        async def route_request(route) -> None:
+            nonlocal status
+            path = urlparse(route.request.url).path
+            if path == "/":
+                await route.fulfill(content_type="text/html", body=render_monitoring_html(review_token="fixture"))
+                return
+            if path == "/api/snapshot":
+                await route.fulfill(json=snapshot)
+                return
+            if path == "/api/control/graph":
+                await asyncio.sleep(1)
+                await route.fulfill(json={"artists": [], "posts": [], "edges": [], "counts": {}, "discovery": {"status": "online"}})
+                return
+            if path == "/api/control/job":
+                if disconnected:
+                    await route.abort()
+                else:
+                    await route.fulfill(json=status)
+                return
+            if path in {"/api/control/resume", "/api/control/pause"}:
+                UUID(route.request.post_data_json["command_id"])
+                requests.append(path)
+                await asyncio.sleep(0.6)
+                status = {"active": True, "revision": status["revision"] + 1,
+                          "loop": {"state": "running" if path.endswith("resume") else "pausing"},
+                          "heartbeat_age_seconds": 1,
+                          "progress": {"phase": "loading_model", "message": "Loading SigLIP fixture", "counters": {"accepted": 12, "imported": 10}}}
+                if path.endswith("pause"):
+                    await route.abort()
+                else:
+                    await route.fulfill(json=status)
+                return
+            await route.fulfill(status=404, json={"error": "not_found"})
+
+        async with browser_api.async_playwright() as p:
+            browser = await p.chromium.launch()
+            page = await browser.new_page(viewport={"width": 1440, "height": 1000})
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            await page.route("**/*", route_request)
+            try:
+                await page.goto("http://localhost:8765/#discovery")
+                resume = page.locator('[data-curation-action="resume"]')
+                pause = page.locator('[data-curation-action="pause"]')
+                await browser_api.expect(resume).to_be_enabled()
+                await resume.click()
+                await browser_api.expect(resume).to_be_disabled()
+                await browser_api.expect(resume).to_have_text("Requesting resume...")
+                await page.evaluate('setCurationState("resume")')
+                await browser_api.expect(pause).to_be_enabled()
+                assert requests == ["/api/control/resume"]
+                await browser_api.expect(resume).to_be_disabled()
+                await browser_api.expect(page.get_by_text("Loading SigLIP fixture", exact=True)).to_be_visible()
+                await page.evaluate('window.scrollTo(0, document.querySelector("#corpus-control").getBoundingClientRect().top + scrollY - document.querySelector("header").offsetHeight - 12)')
+                await page.screenshot(path=str(tmp_path / "curation-desktop.png"))
+                await pause.click()
+                await browser_api.expect(pause).to_be_disabled()
+                await page.wait_for_timeout(750)
+                await page.evaluate("loadCorpusControl()")
+                await browser_api.expect(pause).to_have_text("Pausing...")
+                await browser_api.expect(resume).to_be_disabled()
+                status = {"active": False, "revision": 4, "loop": {"state": "paused"}}
+                await page.evaluate("loadCorpusControl()")
+                await browser_api.expect(resume).to_be_enabled()
+                await page.reload()
+                await browser_api.expect(resume).to_be_enabled()
+                disconnected = True
+                await page.evaluate("loadCorpusControl()")
+                await browser_api.expect(resume).to_be_disabled()
+                await browser_api.expect(page.get_by_text("Status unavailable. Collection may still be running; reconnecting automatically.")).to_be_visible()
+                disconnected = False
+                status = {"active": True, "revision": 5, "loop": {"state": "running"}}
+                await page.evaluate("loadCorpusControl()")
+                await browser_api.expect(pause).to_be_enabled()
+                await page.evaluate('applyControlStatus({active:false,revision:2,loop:{state:"paused"}}); paintCorpusControl()')
+                await browser_api.expect(resume).to_be_disabled()
+                await page.set_viewport_size({"width": 390, "height": 844})
+                await page.evaluate('window.scrollTo(0, document.querySelector("#corpus-control").getBoundingClientRect().top + scrollY - document.querySelector("header").offsetHeight - 12)')
+                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                await page.screenshot(path=str(tmp_path / "curation-mobile.png"))
+                assert not errors, errors
+                print(f"Browser screenshots: {tmp_path}")
+            finally:
+                await browser.close()
+
+    asyncio.run(check())
+
+
+def test_corpus_learning_workspace_in_real_browser(
+    monitoring_inputs: MonitoringInputs, tmp_path: Path,
+) -> None:
+    if os.environ.get("ARTSEARCH_BROWSER_TESTS") != "1":
+        pytest.skip("Set ARTSEARCH_BROWSER_TESTS=1 with Playwright/Chromium installed")
+    import asyncio
+    from urllib.parse import parse_qs, urlparse
+    from artsearch.discovery.learning.schemas import BatchPreference, CorpusFeedback
+
+    browser_api = pytest.importorskip("playwright.async_api")
+    control = CorpusControlService(
+        app_config_path=monitoring_inputs.app_config_path,
+        filter_config_path=monitoring_inputs.filter_config_path,
+        prompt_config_path=monitoring_inputs.prompt_config_path,
+        production_config_path=monitoring_inputs.production_config_path,
+    )
+    learner = control.learning()
+    keys = []
+    for actor in ("did:plc:artist-a", "did:plc:artist-b"):
+        _, key = learner.choose([{"actor": actor, "kind": "expand"}], {"nodes": [{"actor": actor}]}, {})
+        learner.finish(key, {"samples": [{"candidate_id": "gate-1", "decision": "accept", "predicted_class": "comic"}],
+                             "sample_population_size": 1, "counters": {"imported": 1, "api_requests": 5}}, "completed")
+        keys.append(key)
+    snapshot = build_monitoring_snapshot(monitoring_inputs)
+
+    async def check() -> None:
+        feedback_requests = []
+        errors = []
+
+        async def respond(route) -> None:
+            parsed = urlparse(route.request.url)
+            path = parsed.path
+            if path == "/":
+                await route.fulfill(content_type="text/html", body=render_monitoring_html(review_token="fixture"))
+            elif path == "/api/snapshot":
+                await route.fulfill(json=snapshot)
+            elif path == "/api/review/summary":
+                await route.fulfill(json={"conceal_media": True, "discovery": {"enabled": False}})
+            elif path == "/api/control/learning":
+                await route.fulfill(json=learner.summary())
+            elif path == "/api/control/learning/decision":
+                await route.fulfill(json=learner.store.get(parse_qs(parsed.query)["id"][0]))
+            elif path == "/api/control/learning/feedback":
+                payload = route.request.post_data_json
+                feedback_requests.append(payload)
+                appended = learner.store.submit(CorpusFeedback.model_validate(payload), "tester")
+                if len(feedback_requests) == 1:
+                    await route.abort()  # Saved successfully but acknowledgment was lost.
+                else:
+                    await route.fulfill(json={"appended": appended})
+            elif path == "/api/control/learning/preference":
+                learner.store.submit(BatchPreference.model_validate(route.request.post_data_json), "tester")
+                await route.fulfill(json={"appended": True})
+            elif path == "/api/control/learning/train":
+                await asyncio.sleep(0.4)
+                await route.fulfill(json=learner.train())
+            else:
+                await route.fulfill(status=404, json={"error": "not_found"})
+
+        async with browser_api.async_playwright() as p:
+            browser = await p.chromium.launch()
+            page = await browser.new_page(viewport={"width": 1440, "height": 1100})
+            page.on("pageerror", lambda error: errors.append(str(error)))
+            await page.route("**/*", respond)
+            try:
+                await page.goto("http://localhost:8765/?workspace=learning#review")
+                form = page.locator("#corpus-feedback-form")
+                await browser_api.expect(form).to_be_visible()
+                await page.locator("#learning-selected").select_option(keys[0])
+                await form.locator('[name="judgment"]').select_option("useful")
+                await form.locator('[name="note"]').fill("Good variety <script>not executable</script>")
+                await form.get_by_role("button").click()
+                await browser_api.expect(page.get_by_text("Could not confirm save:", exact=False)).to_be_visible()
+                await browser_api.expect(form.locator('[name="note"]')).to_have_value("Good variety <script>not executable</script>")
+                await form.get_by_role("button").click()
+                await browser_api.expect(page.get_by_text("Feedback saved. Eligibility and search rankings are unchanged.")).to_be_visible()
+                assert len(feedback_requests) == 2
+                assert feedback_requests[0]["event_id"] == feedback_requests[1]["event_id"]
+                assert learner.store.counts()["feedback"] == 1
+                await page.locator("#learning-comparison").select_option(keys[1])
+                pair = page.locator("#corpus-preference-form")
+                await pair.locator('[name="objective"]').select_option("personal_taste")
+                await pair.locator('[name="preference"]').select_option("tie")
+                await pair.get_by_role("button").click()
+                await browser_api.expect(pair.get_by_role("button")).to_be_enabled()
+                assert learner.store.counts()["feedback"] == 2
+                assert learner.store.latest_feedback()[-1]["objective"] == "personal_taste"
+                await page.get_by_role("button", name="Train & evaluate locally").click()
+                await browser_api.expect(page.locator('[data-learning-action="train"]')).to_be_disabled()
+                await browser_api.expect(page.get_by_text("Needs feedback:", exact=False)).to_be_visible()
+                await page.evaluate('window.scrollTo(0, document.querySelector("#review-workspace").getBoundingClientRect().top + scrollY - document.querySelector("header").offsetHeight - 12)')
+                await page.screenshot(path=str(tmp_path / "learning-desktop.png"))
+                await page.set_viewport_size({"width": 390, "height": 844})
+                await page.evaluate('window.scrollTo(0, document.querySelector("#review-workspace").getBoundingClientRect().top + scrollY - document.querySelector("header").offsetHeight - 12)')
+                assert await page.evaluate("document.documentElement.scrollWidth <= innerWidth")
+                await page.screenshot(path=str(tmp_path / "learning-mobile.png"))
+                assert not errors, errors
+                print(f"Learning browser screenshots: {tmp_path}")
+            finally:
+                await browser.close()
+
+    asyncio.run(check())
 
 
 def test_dashboard_loads_ignored_environment_without_overwriting_process_values(

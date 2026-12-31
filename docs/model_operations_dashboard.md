@@ -133,6 +133,12 @@ not empirically validated universal constants.
 - recent pipeline runs, processed/skipped/error counts, and object publication;
 - decision recency, monitoring targets, and project-relative evidence sources.
 
+ANN quality is current only when its collection name, model-bundle version,
+eligible-corpus fingerprint and timestamp match the active configuration. Reports
+older than 30 days or missing that lineage remain historical evidence, not current
+recall. The dashboard shows a warning and does not count them as evaluation coverage.
+Regenerate a report for the current index rather than renaming an old report.
+
 ### Discovery And Corpus Control
 
 - a canvas cluster map of accepted corpus artists and PostgreSQL discovery
@@ -140,20 +146,36 @@ not empirically validated universal constants.
 - compact per-artist pulled-post keys derived from canonical AT URIs, with aggregate
   decision state and image count;
 - typed follow/suggested-account graph edges when PostgreSQL is online;
-- **Pull unscanned posts**, which seeds missing high-water marks from prior decisions
-  and runs the existing incremental, deduplicated SigLIP-to-SQLite pipeline;
-- **Expand similar accounts**, with one-to-three-step depth and a hard total Bluesky
-  HTTP-attempt budget;
-- one background job at a time, persisted status, bounded logs, elapsed time, and
-  final pipeline/campaign counters.
+- **Resume** and **Pause** for continuous curation, with checkpointed expansion and
+  refresh queues;
+- immediate command feedback, disabled pending buttons, reconnecting status polls,
+  worker heartbeat, last-progress age, and a recent activity feed;
+- one independent local worker, durable commands, replay-safe checkpoints, and live
+  per-job counters for source requests, classification, and local imports.
 
-The refresh action downloads only newly observed candidates after the high-water
-boundary. The expansion action rotates through existing corpus DIDs so repeated
-runs do not always start from the same artists. Existing-corpus seeds are trusted
-for the first graph hop; every newly discovered account still passes profile safety,
-media sampling, SigLIP qualification, and normal review policy.
+Each round expands the deepest unexpanded eligible artists plus up to 20 previously
+expanded artists, oldest first. After 100 new distinct DIDs, it checks the latest five
+own posts of every current eligible artist. All attachments are checked by candidate
+ID and post CID; settled decisions/imports are skipped and failures remain retryable.
+The 25-child expansion cap, profile safety, creator qualification, and SigLIP gate
+remain in force. The panel shows phase, pending work, discovery count, and refresh
+progress. Pause checkpoints between batches. Closing the dashboard does not stop the
+worker; reopening it reconnects to the same run. After a worker/WSL crash, Resume
+retries saved work. Status and heartbeats are stored locally, without paid monitoring
+or additional cloud polling. R2/embedding/search publication remain separate stages.
+See [continuous curation](corpus_discovery.md#continuous-curation)
+for exact counting, recovery, and configuration semantics.
 
 ### Review And Feedback
+
+The **Corpus learning** workspace adds batch-usefulness labels, two-batch comparisons,
+decision-time policy evidence, and local training/evaluation. It shows source-request
+yield, review effort, seed-artist concentration, held-out regression error, and
+preliminary canary eligibility. Default shadow mode never changes collection order;
+the page does not start intake or promote models. Personal-taste comparisons are
+stored separately and excluded from the corpus model. See
+[human-guided acquisition](corpus_acquisition_learning.md) for the exact metrics,
+limits, and manual promotion/rollback process.
 
 The artwork-gate workspace reads the latest canonical SigLIP decision for each
 candidate. It shows the predicted class, decision, route, final score,

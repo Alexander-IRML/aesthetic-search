@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import pytest
 from collections.abc import Sequence
 from datetime import datetime, timezone
 from pathlib import Path
@@ -28,6 +29,34 @@ from artsearch.discovery.models import (
     SafetyState,
 )
 from artsearch.discovery.pipeline import DiscoveryCoordinator, InitialDiscoverySource
+from artsearch.progress import ProgressReporter, WorkPaused
+
+
+def test_operator_pause_releases_claimed_media_without_consuming_failure_attempt(tmp_path: Path) -> None:
+    profile = _profile("pause")
+    candidate = _candidate(profile.did, "pause")
+    pause_file = tmp_path / "pause"
+    reporter = ProgressReporter(tmp_path / "progress.json", pause_file)
+
+    class PausingMedia:
+        async def process(self, _candidates):
+            pause_file.touch()
+            reporter.checkpoint()
+
+    store = InMemoryDiscoveryStore()
+    coordinator = DiscoveryCoordinator(
+        _config(max_depth=0), store, FakeHydrator([profile], {profile.did: [candidate]}),
+        PausingMedia(), progress=reporter,
+    )
+    with pytest.raises(WorkPaused):
+        asyncio.run(coordinator.run("pause", [InitialDiscoverySource(
+            FakeDiscoveryOracle([_suggestion(profile, "manual")]), DiscoveryRequest(limit=1), "manual",
+        )]))
+    assert len(store.tasks) == 1
+    task = next(iter(store.tasks.values()))
+    assert task.status.value == "pending"
+    assert task.attempts == 0
+    assert not store.leases
 
 
 def test_same_did_keeps_multiple_observations_but_samples_once() -> None:
@@ -447,6 +476,30 @@ def test_existing_corpus_seed_expands_without_reprocessing_its_media() -> None:
         task.action == ExpansionAction.EXPAND_OUTBOUND_FOLLOWS for task in store.tasks.values()
     )
     assert all(task.status.value == "completed" for task in store.tasks.values())
+
+
+def test_scoped_seed_expansion_qualifies_children_without_expanding_them() -> None:
+    seed, child = _profile("seed"), _profile("child")
+    store = InMemoryDiscoveryStore()
+    candidate = _candidate(child.did, "child")
+    processor = _DecisionMediaProcessor({child.did: FilterDecision.ACCEPT})
+    coordinator = DiscoveryCoordinator(
+        _config(max_depth=3), store,
+        FakeHydrator([seed, child], {child.did: [candidate]}), processor,
+        outbound_oracle=FakeDiscoveryOracle([
+            _expansion_suggestion(child, seed, DiscoverySourceType.OUTBOUND_FOLLOW),
+        ]),
+        expansion_seed_dids={seed.did},
+    )
+    summary = asyncio.run(coordinator.run("scoped", [InitialDiscoverySource(
+        FakeDiscoveryOracle([_suggestion(seed, "manual")]), DiscoveryRequest(limit=1),
+        "manual", expand_without_sampling=True,
+    )]))
+    assert summary.creators_qualified == 1
+    assert processor.calls
+    assert not any(task.payload.get("did") == child.did
+                   and task.action == ExpansionAction.EXPAND_OUTBOUND_FOLLOWS
+                   for task in store.tasks.values())
 
 
 def test_score_version_change_forces_creator_resampling() -> None:

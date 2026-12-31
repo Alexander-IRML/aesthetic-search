@@ -3,6 +3,55 @@ from artsearch.bluesky.candidates import candidates_from_feed_item
 from artsearch.bluesky.config import BlueskyModerationConfig
 
 
+def test_latest_five_counts_own_posts_not_images_or_reposts():
+    import asyncio
+    from copy import deepcopy
+    from artsearch.bluesky.candidates import AuthorScanProgress, iter_author_image_candidates
+    from artsearch.bluesky.client import AuthorFeedPage
+
+    def item(name, *, images=1):
+        value = deepcopy(_image_item())
+        value["post"]["uri"] = f"at://did:plc:artist/app.bsky.feed.post/{name}"
+        value["post"]["embed"]["images"] *= images
+        return value
+
+    pin = item("pin")
+    pin["reason"] = {"$type": "app.bsky.feed.defs#reasonPin"}
+    repost = item("repost")
+    repost["reason"] = {"$type": "app.bsky.feed.defs#reasonRepost"}
+    text_only = item("text", images=0)
+    blocked = item("blocked")
+    blocked["post"]["labels"] = [{"val": "porn"}]
+    first = item("first", images=4)
+
+    class Client:
+        pages_seen = 0
+
+        async def iter_author_feed(self, *args, **kwargs):
+            self.pages_seen += 1
+            yield AuthorFeedPage([pin, repost, first, text_only], "next")
+            self.pages_seen += 1
+            yield AuthorFeedPage([first, blocked, item("fourth"), item("fifth", images=2),
+                                  item("sixth")], "another")
+            raise AssertionError("must stop at five posts")
+
+    async def collect():
+        return [candidate async for candidate in iter_author_image_candidates(
+            client, "did:plc:artist", latest_posts=5, progress=progress,
+            moderation=BlueskyModerationConfig(),
+        )]
+
+    client = Client()
+    progress = AuthorScanProgress()
+    candidates = asyncio.run(collect())
+    assert len(candidates) == 7
+    assert {candidate.post_uri.rsplit("/", 1)[-1] for candidate in candidates} == {
+        "first", "fourth", "fifth",
+    }
+    assert progress.own_posts_seen == 5
+    assert client.pages_seen == 2
+
+
 def test_candidates_from_image_embed_extracts_stable_bluesky_fields():
     item = {
         "post": {

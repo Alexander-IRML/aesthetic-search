@@ -32,6 +32,7 @@ from artsearch.api.errors import (
 )
 from artsearch.api.factory import build_image_search_service
 from artsearch.api.image_input import read_validated_image
+from artsearch.api.request_limits import RequestBudgetMiddleware, StrictImageUploadRoute
 from artsearch.api.schemas import (
     ErrorDetail,
     ErrorResponse,
@@ -113,6 +114,8 @@ def create_app(
     )
     application.state.search_service = service
     application.state.api_config = settings
+    application.router.route_class = StrictImageUploadRoute
+    application.add_middleware(RequestBudgetMiddleware, settings=settings)
     limiter = FixedWindowRateLimiter(
         requests=settings.rate_limit_requests,
         window_seconds=settings.rate_limit_window_seconds,
@@ -139,7 +142,7 @@ def create_app(
                 return _security_headers(response)
             content_length = request.headers.get("content-length")
             if content_length and content_length.isdigit():
-                multipart_allowance = 2 * 1024 * 1024
+                multipart_allowance = settings.multipart_overhead_bytes
                 if int(content_length) > settings.max_upload_bytes + multipart_allowance:
                     response = _error_response(
                         request,

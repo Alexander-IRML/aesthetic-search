@@ -10,6 +10,7 @@ from artsearch.artwork_filter.hashing import make_candidate_id
 from artsearch.artwork_filter.schemas import ImageCandidate
 from artsearch.bluesky.client import BlueskyClient
 from artsearch.bluesky.config import BlueskyModerationConfig
+from artsearch.progress import ProgressReporter
 
 
 @dataclass
@@ -21,6 +22,7 @@ class AuthorScanProgress:
     reached_high_water: bool = False
     feed_exhausted: bool = False
     candidate_limit_reached: bool = False
+    own_posts_seen: int = 0
     next_cursor: str | None = None
 
 
@@ -111,10 +113,17 @@ async def iter_author_image_candidates(
     cursor: str | None = None,
     stop_post_uri: str | None = None,
     progress: AuthorScanProgress | None = None,
+    latest_posts: int | None = None,
+    reporter: ProgressReporter | None = None,
 ) -> AsyncIterator[ImageCandidate]:
     if max_candidates is not None and max_candidates <= 0:
         raise ValueError("max_candidates must be positive")
+    if latest_posts is not None and latest_posts <= 0:
+        raise ValueError("latest_posts must be positive")
+    if latest_posts is not None and (cursor or stop_post_uri or max_candidates is not None):
+        raise ValueError("latest_posts cannot be combined with a cursor, high-water mark, or image cap")
     emitted = 0
+    seen_posts: set[str] = set()
     async for page in client.iter_author_feed(
         actor,
         cursor=cursor,
@@ -129,6 +138,25 @@ async def iter_author_image_candidates(
                 progress.feed_exhausted = True
         for item in page.feed:
             post_uri = _feed_item_post_uri(item)
+            if latest_posts is not None:
+                # Reposts and pinned items are not the artist's newest posts.
+                if (
+                    not post_uri
+                    or _is_repost(item)
+                    or (_mapping(item.get("reason")) or {}).get("$type")
+                    == "app.bsky.feed.defs#reasonPin"
+                    or post_uri in seen_posts
+                ):
+                    continue
+                author = _mapping((_mapping(item.get("post")) or {}).get("author")) or {}
+                if actor not in {author.get("did"), author.get("handle")}:
+                    continue
+                seen_posts.add(post_uri)
+                if reporter is not None:
+                    reporter.emit("checking_posts", "Checking own posts for missing artwork.",
+                                  actor=actor, increments={"posts_checked": 1})
+                if progress is not None:
+                    progress.own_posts_seen = len(seen_posts)
             if progress is not None and progress.newest_post_uri is None and post_uri:
                 progress.newest_post_uri = post_uri
             if stop_post_uri and post_uri == stop_post_uri:
@@ -142,6 +170,8 @@ async def iter_author_image_candidates(
                     if progress is not None:
                         progress.candidate_limit_reached = True
                     return
+            if latest_posts is not None and len(seen_posts) >= latest_posts:
+                return
 
 
 def moderation_reasons_from_feed_item(

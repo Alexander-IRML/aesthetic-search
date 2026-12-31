@@ -92,6 +92,7 @@ _TEMPLATE = r"""<!doctype html>
     }
     .button:hover { border-color: #6f7c70; }
     .button.primary { border-color: var(--green); color: #fff; background: var(--green); }
+    .button:disabled { cursor: not-allowed; opacity: 0.5; }
     .status-pill, .tag {
       display: inline-flex;
       align-items: center;
@@ -500,7 +501,16 @@ _TEMPLATE = r"""<!doctype html>
     let filterReview = null;
     let retrievalReview = null;
     const requestedWorkspace = new URLSearchParams(location.search).get("workspace");
-    let reviewWorkspace = ["filter", "retrieval", "discovery"].includes(requestedWorkspace) ? requestedWorkspace : "filter";
+    let reviewWorkspace = ["filter", "retrieval", "discovery", "learning"].includes(requestedWorkspace) ? requestedWorkspace : "filter";
+    let learningSummary = null;
+    let learningSelected = "";
+    let learningComparison = "";
+    let learningBusy = false;
+    let learningMessage = "";
+    let learningStarted = Date.now();
+    let learningEvidence = null;
+    const learningDrafts = new Map();
+    const learningPendingWrites = new Map();
     let filterDecision = "all";
     let filterLabelStatus = "unlabeled";
     let filterOffset = 0;
@@ -512,6 +522,11 @@ _TEMPLATE = r"""<!doctype html>
     let controlJob = null;
     let controlLoading = false;
     let controlMessage = "";
+    let controlPending = null;
+    let controlConnected = false;
+    let controlLastSeen = null;
+    let graphLoadedAt = 0;
+    let graphLoading = false;
     let selectedArtistIndex = 0;
     let controlPollTimer = null;
     let corpusGraphPositions = [];
@@ -783,7 +798,7 @@ _TEMPLATE = r"""<!doctype html>
 
     function renderControlJob() {
       const job = controlJob?.job;
-      if (!job) return `<div class="job-band"><strong>No dashboard job has run yet.</strong><p class="metric-note">Jobs run one at a time and survive in the local audit directory.</p></div>`;
+      if (!job) return "";
       const state = job.state || "unknown";
       const values = Object.entries(job.summary || {}).filter(([, value]) => ["string", "number", "boolean"].includes(typeof value)).slice(0, 12);
       const parameters = Object.entries(job.parameters || {});
@@ -798,20 +813,68 @@ _TEMPLATE = r"""<!doctype html>
       </div>`;
     }
 
+    function renderCurationStatus() {
+      const loop = controlJob?.loop || {};
+      const progress = controlJob?.progress || {};
+      const counts = progress.counters || {};
+      const active = Boolean(controlJob?.active);
+      const state = controlConnected ? loop.state || "paused" : "status unavailable";
+      const unhealthy = controlJob?.worker_stale || controlJob?.progress_stalled || ["failed", "interrupted"].includes(state);
+      const busy = Boolean(controlPending);
+      const pausePending = state === "pausing" || controlPending === "pause";
+      const wait = progress.retry_in_seconds == null ? null : Math.max(0,
+        progress.retry_in_seconds - (Date.now() - Date.parse(progress.updated_at)) / 1000);
+      const metrics = [
+        ["API requests", "api_requests"], ["Posts checked", "posts_checked"], ["Artists observed", "unique_artists"],
+        ["Duplicate accounts", "duplicate_artists"], ["Images checked", "candidates"],
+        ["Accepted", "accepted"], ["Review", "review"], ["Rejected", "rejected"],
+        ["Imported locally", "imported"], ["Already processed", "skipped"], ["Errors", "errors"]
+      ];
+      return `<div class="job-band" aria-live="polite" aria-busy="${busy}">
+        <div class="decision-header"><div><h3>Continuous corpus curation</h3>
+          <p>${esc(controlConnected ? loop.message || "Ready to resume." : "Status unavailable. Collection may still be running; reconnecting automatically.")}</p>
+        </div>${tag(state, unhealthy || !controlConnected ? "warning" : active ? "healthy" : "info")}</div>
+        <div class="job-summary">
+          <button class="button primary" type="button" data-curation-action="resume" ${busy || active || !controlConnected ? "disabled" : ""}>${controlPending === "resume" ? "Requesting resume..." : "Resume"}</button>
+          <button class="button" type="button" data-curation-action="pause" ${busy || !active || pausePending || !controlConnected ? "disabled" : ""}>${pausePending ? "Pausing..." : "Pause"}</button>
+          <span>${esc(controlMessage)}</span>
+        </div>
+        <div class="job-summary">
+          ${tag(`Phase: ${humanize(progress.phase || loop.phase || "idle")}`, "info")}
+          ${tag(`Heartbeat: ${controlJob?.heartbeat_age_seconds == null ? "not yet received" : decimal(controlJob.heartbeat_age_seconds, 0) + "s ago"}`, unhealthy ? "warning" : "info")}
+          ${tag(`Last progress: ${controlJob?.last_progress_age_seconds == null ? "not yet reported" : decimal(controlJob.last_progress_age_seconds, 0) + "s ago"}`, "info")}
+          ${tag(`Last contact: ${controlLastSeen ? formatDate(controlLastSeen) : "connecting"}`, "info")}
+        </div>
+        <p>${esc(progress.message || "No current batch.")} ${esc(progress.actor || loop.current_actor || "")}</p>
+        ${controlJob?.progress_stalled ? `<p role="status">No new stage progress for over five minutes. The worker may still be busy; inspect the latest job before retrying.</p>` : ""}
+        ${wait !== null && active ? `<p>Retry in ${number(Math.ceil(wait))} seconds.</p>` : ""}
+        ${loop.next_cycle_at && active ? `<p>Next round: ${esc(formatDate(loop.next_cycle_at))}</p>` : ""}
+        <div class="job-summary">
+          ${tag(`New discoveries: ${number(loop.discoveries_since_refresh || 0)} / ${number(loop.refresh_every_discoveries || 100)}`, "info")}
+          ${tag(`Expansion remaining: ${number(loop.expansion_remaining || 0)}`, "info")}
+          ${tag(`Refresh: ${number(loop.refresh_done || 0)} / ${number(loop.refresh_total || 0)} artists`, "info")}
+          ${tag(`Jobs with errors: ${number(loop.partial_failures || 0)}`, loop.partial_failures ? "warning" : "info")}
+        </div>
+        <h4>Current / latest artist job</h4><div class="job-summary">${metrics.map(([label, key]) => tag(`${label}: ${number(counts[key] || 0)}`, key === "errors" && counts[key] ? "warning" : "info")).join("")}</div>
+        <p class="metric-note">Local intake only. R2 upload, CLIP/CSD embeddings, and search publication are separate downstream jobs. Pause before stopping WSL; closing this dashboard does not stop collection.</p>
+        <details><summary>Recent activity</summary><div class="post-key-list">${(controlJob?.events || []).map(event => `<div class="post-key-row"><span>${esc(formatDate(event.at))}</span><span>${esc(humanize(event.phase || event.state))}: ${esc(event.message || "")}</span></div>`).join("") || "No activity recorded."}</div></details>
+      </div>`;
+    }
+
     function renderCorpusControl() {
       if (!reviewToken) return `<div class="empty">Corpus controls are available only from the localhost dashboard.</div>`;
-      if (controlLoading && !corpusGraph) return `<div class="loading">Building the local artist and post graph...</div>`;
-      if (!corpusGraph) return `<div class="empty">${esc(controlMessage || "Corpus graph has not loaded.")}</div>`;
-      const counts = corpusGraph.counts || {};
+      const counts = corpusGraph?.counts || {};
       const active = Boolean(controlJob?.active);
-      const discovery = corpusGraph.discovery || {};
+      const discovery = corpusGraph?.discovery || {};
       return `
+        ${renderCurationStatus()}
+        ${renderControlJob()}
         <div class="metrics-grid">
           ${metric("Corpus artists", number(counts.corpus_artists), `${number(counts.discovered_artists)} candidates outside corpus`)}
           ${metric("Pulled post keys", number(counts.posts), "compact hashes over canonical AT URIs")}
           ${metric("Accepted artworks", number(counts.artworks), "local canonical SQLite")}
           ${metric("Creator edges", number(counts.edges), esc(discovery.status || "unknown"))}
-          ${metric("Control job", active ? tag("Running", "info") : tag(controlJob?.job?.state || "Idle", controlJob?.job?.state === "failed" ? "critical" : "healthy"), controlJob?.job?.job_id || "no prior job")}
+          ${metric("Control job", tag(controlConnected ? controlJob?.loop?.state || "Idle" : "Unknown", controlConnected ? active ? "info" : "healthy" : "warning"), controlJob?.job?.job_id || "no prior job")}
           ${metric("Graph source", tag(discovery.status || "local", discovery.status === "online" ? "healthy" : "warning"), discovery.message || "PostgreSQL relationships available")}
         </div>
         <div class="corpus-map-layout" style="margin-top:10px">
@@ -826,32 +889,7 @@ _TEMPLATE = r"""<!doctype html>
           </div>
           <aside id="corpus-artist-detail" class="corpus-map-detail">${renderSelectedArtist()}</aside>
         </div>
-        <div class="control-grid" style="margin-top:10px">
-          <div class="panel"><h3>Pull missing posts</h3>
-            <form id="corpus-refresh-form" class="control-form">
-              <div class="control-fields">
-                <label>New image cap<input name="max_new_images" type="number" min="1" max="5000" value="500"></label>
-                <label>Pages / artist<input name="max_pages_per_artist" type="number" min="1" max="20" value="2"></label>
-                <label>Images / artist<input name="max_images_per_artist" type="number" min="1" max="100" value="20"></label>
-              </div>
-              <div class="control-fields">
-                <label>Artist scan cap<input name="artist_limit" type="number" min="1" max="5000" value="${Math.max(1, counts.corpus_artists || 1)}"></label>
-              </div>
-              <button class="button primary" type="submit" ${active || !corpusGraph.controls?.can_refresh ? "disabled" : ""}>Pull unscanned posts</button>
-            </form>
-          </div>
-          <div class="panel"><h3>Grow creator graph</h3>
-            <form id="corpus-expand-form" class="control-form">
-              <div class="control-fields">
-                <label>Steps out<input name="depth" type="number" min="1" max="3" value="1"></label>
-                <label>Bluesky query cap<input name="request_budget" type="number" min="1" max="2000" value="100"></label>
-              </div>
-              <button class="button primary" type="submit" ${active || !corpusGraph.controls?.can_expand ? "disabled" : ""}>Expand similar accounts</button>
-            </form>
-          </div>
-        </div>
-        ${renderControlJob()}
-        <div class="review-message" style="margin-top:8px">${esc(controlMessage)}</div>`;
+        <div class="review-message" style="margin-top:8px">${graphLoading ? "Refreshing corpus map..." : ""}</div>`;
     }
 
     function renderDiscovery(s) {
@@ -1155,6 +1193,69 @@ _TEMPLATE = r"""<!doctype html>
         </form>`;
     }
 
+    function renderLearningBatch(item, label) {
+      if (!item) return `<div class="empty">No completed batch selected.</div>`;
+      const outcome = item.outcome || {};
+      const counts = outcome.counters || {};
+      return `<section class="panel"><h3>${esc(label)}: ${esc(item.chosen.actor)}</h3>
+        <p class="metric-note">${esc(item.chosen.kind)} · ${esc(formatDate(item.created_at))} · ${esc(item.status)}</p>
+        <div class="job-summary">${tag(`Imported ${number(counts.imported)}`, "info")}${tag(`Requests ${number(counts.api_requests)}`, "info")}${tag(`Duplicates ${number(counts.duplicates)}`, "info")}${tag(`Seconds ${decimal(outcome.duration_seconds, 1)}`, "info")}</div>
+        <p class="metric-note">Random sample of ${number(outcome.sample_population_size || 0)} ACCEPT/REVIEW candidates. A sample is not proof of authorship or publication.</p>
+        <div class="retrieval-grid">${(outcome.samples || []).map(sample => `<article class="result-card">
+          ${concealedMedia("filter", sample.candidate_id, `learning:${item.id}`, true)}
+          <div class="result-body"><h3>${esc(humanize(sample.predicted_class))}</h3><p>${esc(sample.decision)}</p></div>
+        </article>`).join("") || `<div class="empty">No image sample was recorded for this batch.</div>`}</div></section>`;
+    }
+
+    function renderLearningWorkspace() {
+      const s = learningSummary;
+      const entries = learningEntries();
+      const selected = entries.find(item => item.id === learningSelected);
+      const comparison = entries.find(item => item.id === learningComparison);
+      const report = s?.model?.report;
+      const options = (value, exclude="") => `<option value="">Select batch</option>` + entries.filter(item => item.id !== exclude).map(item => `<option value="${esc(item.id)}" ${item.id === value ? "selected" : ""}>${esc(item.chosen.actor)} · ${esc(formatDate(item.created_at))}${item.judgment ? " · reviewed" : ""}</option>`).join("");
+      const disabled = learningBusy ? "disabled" : "";
+      const draft = learningDrafts.get(`judgment:${learningSelected}`) || {};
+      const pairDraft = learningDrafts.get(`preference:${learningSelected}:${learningComparison}`) || {};
+      return `<div class="section-heading"><div><h2>Corpus learning</h2><p>Corpus usefulness and representation coverage. Search ratings and policy decisions stay separate.</p></div>
+        <div class="review-actions"><button class="button" data-learning-action="refresh" ${disabled}>Refresh</button><button class="button" data-learning-action="train" ${disabled}>${learningBusy ? "Working..." : "Train & evaluate locally"}</button></div></div>
+        <div class="review-message" role="status">${esc(learningMessage)}</div>
+        ${!s ? `<div class="empty">${learningBusy ? "Loading acquisition evidence..." : "No learning status loaded."}</div>` : `
+        <div class="metrics-grid">
+          ${metric("Execution mode", esc(s.mode), s.promoted_model ? `Promoted ${esc(s.promoted_model)}` : "Baseline collector remains in control")}
+          ${metric("Recorded decisions", number(s.counts.decisions), "Decision-time features and selection probabilities")}
+          ${metric("Feedback events", number(s.counts.feedback), `Training needs ${number(s.minimum_labels)} labels / ${number(s.minimum_artists)} artists`)}
+          ${metric("Imports / 100 requests", decimal(s.imports_per_100_requests, 1), `${number(s.recent_completed)} recent completed jobs; not human-approved yield`)}
+          ${metric("Validation MSE", decimal(report?.validation_mse), report ? `Constant baseline ${decimal(report.baseline_mse)}` : "Not trained")}
+          ${metric("Policy uplift", "Not measured", "Shadow recommendations are not executed outcomes")}
+          ${metric("Useful reviewed batches", pct(s.recent_useful_batch_rate), `${number(s.labeled_recent_batches)} recent reviewed jobs; not image precision`)}
+          ${metric("Collection concentration", pct(s.recent_top_artist_share), `${number(s.recent_distinct_artists)} recent seed artists; not style diversity`)}
+          ${metric("Review time", `${decimal(s.review_minutes, 1)} min`, "Latest timed judgments; browser dwell is approximate")}
+        </div>
+        ${report ? `<div class="text-evidence">Model ${esc(s.model.id)}\nHeld-out: ${number(report.validation_labels)} batches / ${number(report.validation_artists)} artists\nMSE improvement 95% artist-bootstrap interval: ${decimal(report.improvement_ci95[0])} to ${decimal(report.improvement_ci95[1])}\n${esc(report.semantics)}\nCanary readiness: ${report.canary_eligible ? "passed preliminary checks; manual promotion still required" : "not demonstrated"}</div>` : ""}
+        <p class="metric-note">${esc(s.evaluation_note)} SAC is deferred; these are bounded acquisition recommendations, not a learned content gate.</p>
+        <p class="metric-note">Pending samples are chosen independently of model scores, at most one per artist. Recent jobs are also available.</p>
+        <div class="review-controls"><label>Batch A<select id="learning-selected" ${disabled}>${options(learningSelected)}</select></label>
+          <label>Compare with B<select id="learning-comparison" ${disabled}>${options(learningComparison, learningSelected)}</select></label></div>
+        ${!entries.length ? `<div class="empty">No completed learning batches yet. Future curation runs will record evidence automatically; this page does not start collection.</div>` : `
+          <div class="${comparison ? "split" : ""}">${renderLearningBatch(selected, "A")}${comparison ? renderLearningBatch(comparison, "B") : ""}</div>
+          ${selected ? `<form id="corpus-feedback-form" class="review-form">
+            <div class="field"><label>Value to the corpus<select name="judgment" required ${disabled}>
+              <option value="">Choose a judgment</option>${["useful", "redundant", "not_useful", "unsure"].map(value => `<option value="${value}" ${(draft.judgment ?? selected.judgment?.judgment) === value ? "selected" : ""}>${humanize(value)}</option>`).join("")}
+            </select></label></div><div class="field"><label>Reason<textarea name="note" maxlength="2000" ${disabled}>${esc(draft.note ?? selected.judgment?.note ?? "")}</textarea></label></div>
+            <button type="submit" class="button primary" ${disabled}>Save corpus judgment</button></form>
+            <details><summary>Decision evidence</summary><p>Executed: ${esc(selected.chosen.actor)} · selection probability ${decimal(selected.selection_probability)} · ${esc(selected.mode)}</p>
+              <p>Shadow recommendation: ${esc(selected.shadow_choice.actor)} · model ${esc(selected.model_id || "none; untrained baseline")}</p>
+              <p>Coverage is an artist representation proxy, not measured style diversity. Individual eligibility and content rules are unchanged.</p>
+              <div class="table-wrap"><table><thead><tr><th>Alternative</th><th>Predicted usefulness</th><th>Coverage proxy</th><th>Score</th><th>Executed policy P</th><th>Shadow P</th></tr></thead><tbody>
+                ${(learningEvidence?.id === selected.id ? learningEvidence.choices : []).map(choice => `<tr><td>${esc(choice.action.actor)}</td><td>${decimal(choice.predicted_usefulness)}</td><td>${decimal(choice.coverage_proxy)}</td><td>${decimal(choice.score)}</td><td>${decimal(choice.probability)}</td><td>${decimal(choice.shadow_probability)}</td></tr>`).join("")}
+              </tbody></table></div></details>` : ""}
+          ${selected && comparison ? `<form id="corpus-preference-form" class="review-form">
+            <div class="field-grid"><label>Comparison objective<select name="objective" ${disabled}><option value="corpus_usefulness">Corpus usefulness</option><option value="personal_taste" ${pairDraft.objective === "personal_taste" ? "selected" : ""}>Personal taste (stored separately)</option></select></label>
+            <label>Preference<select name="preference" required ${disabled}><option value="">Choose</option>${[["left", "A"], ["right", "B"], ["tie", "Tie"], ["unsure", "Cannot judge"]].map(([value, label]) => `<option value="${value}" ${pairDraft.preference === value ? "selected" : ""}>${label}</option>`).join("")}</select></label></div>
+            <button type="submit" class="button" ${disabled}>Save comparison</button></form>` : ""}`}`}`;
+    }
+
     function renderReview() {
       if (!reviewToken) return `<div class="empty">Human review is available only when this dashboard is bound to localhost.</div>`;
       const filter = reviewSummary?.filter || {};
@@ -1174,8 +1275,9 @@ _TEMPLATE = r"""<!doctype html>
           <button class="button" aria-pressed="${reviewWorkspace === "filter"}" data-review-action="workspace" data-workspace="filter">Artwork gate decisions</button>
           <button class="button" aria-pressed="${reviewWorkspace === "retrieval"}" data-review-action="workspace" data-workspace="retrieval">Retrieval feedback</button>
           <button class="button" aria-pressed="${reviewWorkspace === "discovery"}" data-review-action="workspace" data-workspace="discovery">Creator discovery</button>
+          <button class="button" aria-pressed="${reviewWorkspace === "learning"}" data-review-action="workspace" data-workspace="learning">Corpus learning</button>
         </div>
-        <div id="review-workspace">${reviewWorkspace === "filter" ? renderFilterWorkspace() : reviewWorkspace === "retrieval" ? renderRetrievalWorkspace() : renderDiscoveryWorkspace()}</div>`;
+        <div id="review-workspace">${reviewWorkspace === "filter" ? renderFilterWorkspace() : reviewWorkspace === "retrieval" ? renderRetrievalWorkspace() : reviewWorkspace === "learning" ? renderLearningWorkspace() : renderDiscoveryWorkspace()}</div>`;
     }
 
     function paintReview() {
@@ -1186,7 +1288,9 @@ _TEMPLATE = r"""<!doctype html>
     function paintCorpusControl() {
       const container = document.getElementById("corpus-control");
       if (!container) return;
+      const expanded = container.querySelector("details")?.open;
       container.innerHTML = renderCorpusControl();
+      if (expanded && container.querySelector("details")) container.querySelector("details").open = true;
       requestAnimationFrame(drawCorpusGraph);
     }
 
@@ -1288,71 +1392,96 @@ _TEMPLATE = r"""<!doctype html>
       };
     }
 
-    async function controlGet(path) {
-      const query = new URLSearchParams({token: reviewToken});
-      const response = await fetch(`${path}?${query}`, {cache: "no-store"});
-      const payload = await response.json();
-      if (!response.ok) throw new Error(payload.message || payload.error || `HTTP ${response.status}`);
-      return payload;
+    async function controlGet(path, params={}) {
+      const query = new URLSearchParams({...params, token: reviewToken});
+      return controlFetch(`${path}?${query}`, {cache: "no-store"}, path.endsWith("/graph") ? 20000 : 8000);
     }
 
     async function controlPost(path, payload) {
-      const response = await fetch(path, {
+      return controlFetch(path, {
         method: "POST",
         headers: {"Content-Type": "application/json", "X-ArtSearch-Review-Token": reviewToken},
         body: JSON.stringify(payload)
       });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body.message || body.error || `HTTP ${response.status}`);
-      return body;
+    }
+
+    async function controlFetch(path, options, timeout=8000) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeout);
+      try {
+        const response = await fetch(path, {...options, signal: controller.signal});
+        const body = await response.json();
+        if (!response.ok) throw new Error(body.message || body.error || `HTTP ${response.status}`);
+        return body;
+      } catch (error) {
+        if (error.name === "AbortError") throw new Error("Request timed out. Checking worker status before allowing another command.");
+        throw error;
+      } finally { clearTimeout(timer); }
+    }
+
+    function applyControlStatus(value) {
+      if ((value.revision ?? 0) >= (controlJob?.revision ?? 0)) controlJob = value;
+      controlConnected = true;
+      controlLastSeen = new Date().toISOString();
+    }
+
+    async function refreshCorpusGraph() {
+      if (graphLoading) return;
+      graphLoading = true;
+      graphLoadedAt = Date.now();
+      try {
+        corpusGraph = await controlGet("/api/control/graph");
+        selectedArtistIndex = Math.min(selectedArtistIndex, Math.max(0, corpusGraph.artists.length - 1));
+      } catch (error) {
+        controlMessage = `Map refresh failed: ${error.message}. Worker controls remain separate.`;
+      } finally { graphLoading = false; paintCorpusControl(); }
     }
 
     function scheduleControlPoll() {
       clearTimeout(controlPollTimer);
-      if (!controlJob?.active) return;
+      if (!reviewToken) return;
       controlPollTimer = setTimeout(async () => {
-        const wasActive = Boolean(controlJob?.active);
         try {
-          controlJob = await controlGet("/api/control/job");
-          paintCorpusControl();
-          if (wasActive && !controlJob.active) {
-            corpusGraph = await controlGet("/api/control/graph");
-            controlMessage = "Corpus state refreshed after job completion.";
-            paintCorpusControl();
-            load(true);
-          }
+          applyControlStatus(await controlGet("/api/control/job"));
+          if (!controlPending) controlMessage = "";
+          if (activeTab === "discovery" && Date.now() - graphLoadedAt > 60000) refreshCorpusGraph();
         } catch (error) {
-          controlMessage = error.message; paintCorpusControl();
+          controlConnected = false;
+          controlMessage = error.message;
         }
+        paintCorpusControl();
         scheduleControlPoll();
-      }, 2000);
+      }, !controlConnected ? 5000 : controlJob?.active ? 2000 : 5000);
     }
 
     async function loadCorpusControl() {
       if (!reviewToken || controlLoading) return;
       controlLoading = true; paintCorpusControl();
       try {
-        [corpusGraph, controlJob] = await Promise.all([
-          controlGet("/api/control/graph"),
-          controlGet("/api/control/job")
-        ]);
-        selectedArtistIndex = Math.min(selectedArtistIndex, Math.max(0, corpusGraph.artists.length - 1));
+        applyControlStatus(await controlGet("/api/control/job"));
+        refreshCorpusGraph();
         controlMessage = "";
       } catch (error) {
+        controlConnected = false;
         controlMessage = error.message;
       } finally {
         controlLoading = false; paintCorpusControl(); scheduleControlPoll();
       }
     }
 
-    async function startCorpusJob(path, form) {
-      const payload = Object.fromEntries(new FormData(form).entries());
-      controlMessage = "Starting bounded background job..."; paintCorpusControl();
+    async function setCurationState(action) {
+      if (controlPending || !controlConnected) return;
+      controlPending = action;
+      controlMessage = action === "resume" ? "Sending resume request..." : "Sending pause request...";
+      paintCorpusControl();
       try {
-        controlJob = await controlPost(path, payload);
-        controlMessage = "Job accepted. This panel will update while it runs.";
+        applyControlStatus(await controlPost(action === "resume" ? "/api/control/resume" : "/api/control/pause", {command_id: crypto.randomUUID()}));
+        controlMessage = action === "resume" ? "Resume accepted." : "Pause accepted; waiting for a safe checkpoint.";
       } catch (error) {
+        controlConnected = false;
         controlMessage = error.message;
+      } finally {
+        controlPending = null;
       }
       paintCorpusControl(); scheduleControlPoll();
     }
@@ -1415,11 +1544,83 @@ _TEMPLATE = r"""<!doctype html>
         if (reviewWorkspace === "filter" && !filterReview) await loadFilterReview();
         if (reviewWorkspace === "retrieval" && !retrievalReview) await loadRetrievalReview();
         if (reviewWorkspace === "discovery" && !discoveryReview) await loadDiscoveryReview();
+        if (reviewWorkspace === "learning" && !learningSummary) await loadLearning();
       } catch (error) {
         reviewLoading = false; reviewMessage = error.message;
         paintReview();
       }
     }
+
+    function learningEntries() {
+      const items = new Map();
+      for (const item of [...(learningSummary?.pending_review || []), ...(learningSummary?.recent || [])]) items.set(item.id, item);
+      return [...items.values()].filter(item => ["completed", "partial"].includes(item.status));
+    }
+
+    async function loadLearningEvidence() {
+      const selected = learningSelected;
+      const result = selected ? await controlGet("/api/control/learning/decision", {id: selected}) : null;
+      if (selected === learningSelected) { learningEvidence = result; paintReview(); }
+    }
+
+    async function loadLearning() {
+      learningSummary = await controlGet("/api/control/learning");
+      const entries = learningEntries();
+      if (!entries.some(item => item.id === learningSelected)) {
+        learningSelected = (entries.find(item => !item.judgment) || entries[0])?.id || "";
+        learningStarted = Date.now();
+      }
+      if (learningComparison === learningSelected || !entries.some(item => item.id === learningComparison)) learningComparison = "";
+      paintReview();
+      await loadLearningEvidence();
+    }
+
+    document.addEventListener("click", async event => {
+      const button = event.target.closest("[data-learning-action]");
+      if (!button || learningBusy) return;
+      learningBusy = true; learningMessage = "Working locally..."; paintReview();
+      try {
+        if (button.dataset.learningAction === "train") {
+          const result = await controlPost("/api/control/learning/train", {});
+          learningMessage = result.status === "trained" ? "Model evaluated and saved for shadow scoring. No live policy was promoted." : `${humanize(result.status)}: ${result.labels} labels / ${result.artists} artists. ${result.message || ""}`;
+        } else learningMessage = "";
+        await loadLearning();
+      } catch (error) { learningMessage = error.message; }
+      finally { learningBusy = false; paintReview(); }
+    });
+
+    document.addEventListener("change", event => {
+      if (event.target.id === "learning-selected") { learningSelected = event.target.value; learningStarted = Date.now(); if (learningComparison === learningSelected) learningComparison = ""; paintReview(); loadLearningEvidence().catch(error => { learningMessage = error.message; paintReview(); }); }
+      if (event.target.id === "learning-comparison") { learningComparison = event.target.value; paintReview(); }
+    });
+
+    document.addEventListener("input", event => {
+      const form = event.target.closest("#corpus-feedback-form, #corpus-preference-form");
+      if (!form) return;
+      const key = form.id === "corpus-feedback-form" ? `judgment:${learningSelected}` : `preference:${learningSelected}:${learningComparison}`;
+      learningDrafts.set(key, Object.fromEntries(new FormData(form)));
+    });
+
+    document.addEventListener("submit", async event => {
+      if (!["corpus-feedback-form", "corpus-preference-form"].includes(event.target.id)) return;
+      event.preventDefault();
+      if (learningBusy) return;
+      const comparing = event.target.id === "corpus-preference-form";
+      const fields = Object.fromEntries(new FormData(event.target));
+      const values = comparing ? {...fields, left_id: learningSelected, right_id: learningComparison} : {...fields, decision_id: learningSelected};
+      const signature = JSON.stringify(values);
+      const payload = learningPendingWrites.get(signature) || {...values, event_id: crypto.randomUUID(), ...(!comparing ? {review_seconds: Math.min(86400, (Date.now() - learningStarted) / 1000)} : {})};
+      learningPendingWrites.set(signature, payload);
+      learningBusy = true; learningMessage = "Saving corpus feedback..."; paintReview();
+      try {
+        await controlPost(`/api/control/learning/${comparing ? "preference" : "feedback"}`, payload);
+        learningPendingWrites.delete(signature);
+        learningDrafts.delete(comparing ? `preference:${learningSelected}:${learningComparison}` : `judgment:${learningSelected}`);
+        learningMessage = "Feedback saved. Eligibility and search rankings are unchanged.";
+        await loadLearning();
+      } catch (error) { learningMessage = `Could not confirm save: ${error.message}`; }
+      finally { learningBusy = false; paintReview(); }
+    });
 
     function render() {
       if (!snapshot) return;
@@ -1454,7 +1655,10 @@ _TEMPLATE = r"""<!doctype html>
         clearTimeout(refreshTimer);
         refreshTimer = setTimeout(() => load(false), snapshot.monitoring.refresh_seconds * 1000);
       } catch (error) {
-        document.getElementById("app").innerHTML = `<div class="summary-band" data-level="critical"><div><h2>Dashboard refresh failed</h2><p>${esc(error.message)}</p></div></div>`;
+        document.getElementById("generated-at").textContent = `Metrics refresh failed: ${error.message}. Corpus controls reconnect independently.`;
+        if (!snapshot) document.getElementById("app").innerHTML = `<section class="tab-panel" data-panel="discovery"><div id="corpus-control">${renderCorpusControl()}</div></section>`;
+        clearTimeout(refreshTimer);
+        refreshTimer = setTimeout(() => load(false), 10000);
       } finally { button.disabled = false; button.textContent = "Refresh"; }
     }
 
@@ -1487,6 +1691,10 @@ _TEMPLATE = r"""<!doctype html>
       }
     }));
     window.addEventListener("hashchange", () => activateTab(location.hash.slice(1), false));
+    document.addEventListener("click", event => {
+      const button = event.target.closest("[data-curation-action]");
+      if (button && !button.disabled) setCurationState(button.dataset.curationAction);
+    });
     activateTab(activeTab, false);
     document.getElementById("refresh").addEventListener("click", () => load(true));
     window.addEventListener("resize", () => {
@@ -1511,14 +1719,6 @@ _TEMPLATE = r"""<!doctype html>
       }
     });
     document.addEventListener("submit", async event => {
-      if (["corpus-refresh-form", "corpus-expand-form"].includes(event.target.id)) {
-        event.preventDefault();
-        await startCorpusJob(
-          event.target.id === "corpus-refresh-form" ? "/api/control/refresh" : "/api/control/expand",
-          event.target
-        );
-        return;
-      }
       if (!["filter-label-form", "creator-review-form"].includes(event.target.id)) return;
       event.preventDefault();
       const form = new FormData(event.target);

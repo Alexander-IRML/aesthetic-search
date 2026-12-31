@@ -30,6 +30,9 @@ class FakeRouter:
 
 
 class FakeCorpusStore:
+    def allowed_candidates(self, candidates):
+        return list(candidates)
+
     def persist_batch(self, candidates, results, routed):
         return {
             "imported": 0,

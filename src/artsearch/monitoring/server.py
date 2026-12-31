@@ -15,6 +15,7 @@ import webbrowser
 from sqlalchemy.exc import SQLAlchemyError
 
 from artsearch.artwork_filter.errors import ArtworkFilterError
+from artsearch.discovery.learning.schemas import BatchPreference, CorpusFeedback
 from artsearch.monitoring.config import load_monitoring_config
 from artsearch.monitoring.corpus_control import (
     CorpusControlConflictError,
@@ -51,6 +52,12 @@ class MonitoringHTTPServer(ThreadingHTTPServer):
     daemon_threads = True
     allow_reuse_address = True
     review_token = ""
+    corpus_control: CorpusControlService | None = None
+
+    def server_close(self) -> None:
+        if self.corpus_control is not None:
+            self.corpus_control.close()
+        super().server_close()
 
 
 def create_monitoring_server(
@@ -88,6 +95,7 @@ def create_monitoring_server(
     handler = _handler(provider, review, control)
     server = MonitoringHTTPServer((host, port), handler)
     server.review_token = review.token if review is not None else ""
+    server.corpus_control = control
     return server
 
 
@@ -108,7 +116,7 @@ def serve_monitoring_dashboard(
     actual_port = int(server.server_address[1])
     url = f"http://{host}:{actual_port}/"
     print(f"ArtSearch model dashboard: {url}", flush=True)
-    print("Close this window or press Ctrl+C to stop it.", flush=True)
+    print("Ctrl+C stops the dashboard only. Use Pause to stop corpus collection.", flush=True)
     if open_browser:
         _open_url(url)
     try:
@@ -229,6 +237,20 @@ def _handler(
                 return
             try:
                 payload = self._read_json()
+                if parsed.path == "/api/control/learning/feedback":
+                    assert control is not None
+                    appended = control.learning().store.submit(CorpusFeedback.model_validate(payload), review.annotator)
+                    self._json({"appended": appended})
+                    return
+                if parsed.path == "/api/control/learning/preference":
+                    assert control is not None
+                    appended = control.learning().store.submit(BatchPreference.model_validate(payload), review.annotator)
+                    self._json({"appended": appended})
+                    return
+                if parsed.path == "/api/control/learning/train":
+                    assert control is not None
+                    self._json(control.learning().train())
+                    return
                 if parsed.path == "/api/review/filter-label":
                     self._json(review.submit_filter_label(payload))
                     return
@@ -245,6 +267,14 @@ def _handler(
                 if parsed.path == "/api/control/expand":
                     assert control is not None
                     self._json(control.start_expand(payload), status=HTTPStatus.ACCEPTED)
+                    return
+                if parsed.path == "/api/control/resume":
+                    assert control is not None
+                    self._json(control.resume(payload.get("command_id")), status=HTTPStatus.ACCEPTED)
+                    return
+                if parsed.path == "/api/control/pause":
+                    assert control is not None
+                    self._json(control.pause(payload.get("command_id")), status=HTTPStatus.ACCEPTED)
                     return
                 self._json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
             except KeyError as exc:
@@ -281,12 +311,20 @@ def _handler(
                 self._json({"error": "forbidden"}, status=HTTPStatus.FORBIDDEN)
                 return
             try:
+                if parsed.path == "/api/control/learning":
+                    self._json(control.learning().summary())
+                    return
+                if parsed.path == "/api/control/learning/decision":
+                    self._json(control.learning().store.get(query.get("id", [""])[0]))
+                    return
                 if parsed.path == "/api/control/graph":
                     self._json(control.graph())
                     return
                 if parsed.path == "/api/control/job":
                     self._json(control.status())
                     return
+                self._json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
+            except KeyError:
                 self._json({"error": "not_found"}, status=HTTPStatus.NOT_FOUND)
             except (SQLAlchemyError, OSError, RuntimeError, ValueError) as exc:
                 self._json(

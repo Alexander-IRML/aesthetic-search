@@ -9,6 +9,7 @@ from typing import Protocol
 
 import numpy as np
 from PIL import Image
+from artsearch.progress import ProgressReporter
 
 from artsearch.artwork_filter.config import ArtworkFilterConfig
 from artsearch.artwork_filter.ensemble import DecisionEngine
@@ -77,8 +78,10 @@ class ArtworkFilterService:
         feature_store: FeatureStore | None = None,
         decision_store: DecisionStore | None = None,
         decision_engine: DecisionEngine | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         self.config = config
+        self.progress = progress or ProgressReporter()
         self._owns_image_loader = image_loader is None
         self.image_loader = image_loader or HttpOrLocalImageLoader(config)
         self.visual_classifier = visual_classifier
@@ -107,8 +110,10 @@ class ArtworkFilterService:
             return []
 
         starts = [perf_counter() for _ in candidates]
+        self.progress.emit("downloading", "Downloading and validating thumbnail batch.", batch_size=len(candidates))
         loaded = await self._load_many(candidates)
         try:
+            self.progress.emit("classifying", "Applying media rules and SigLIP artwork classification.", batch_size=len(candidates))
             return self._classify_loaded(candidates, loaded, starts)
         finally:
             for loaded_or_error in loaded:

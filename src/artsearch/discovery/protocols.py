@@ -122,9 +122,12 @@ class DiscoveryStore(Protocol):
         lease_seconds: int,
         campaign_id: uuid.UUID | None = None,
         prefer_high_priority: bool = True,
+        expansion_seed_dids: set[str] | None = None,
     ) -> list[FrontierTask]: ...
 
     def complete_task(self, task_id: uuid.UUID, worker_id: str) -> bool: ...
+
+    def release_task(self, task_id: uuid.UUID, worker_id: str) -> bool: ...
 
     def fail_task(
         self,

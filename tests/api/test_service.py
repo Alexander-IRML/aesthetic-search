@@ -492,6 +492,29 @@ def test_slow_completion_for_one_query_does_not_block_another_search() -> None:
     assert telemetry.starts == 2
 
 
+def test_catalog_suppression_backfills_without_returning_removed_images() -> None:
+    class SuppressingCatalog(_Catalog):
+        async def get_many(self, artwork_ids):
+            records = await super().get_many(artwork_ids)
+            records.pop("art-1", None)
+            return records
+
+    service = _service(_Search())
+    service.catalog = SuppressingCatalog()
+
+    async def scenario():
+        try:
+            return await service.search_image(Image.new("RGB", (24, 24)),
+                client_session_key="suppression-test", upload_decode_ms=0)
+        finally:
+            await service.aclose()
+
+    response = asyncio.run(scenario())
+    assert response.result_count == 10
+    assert [item.artwork_id for item in response.results] == [f"art-{i}" for i in range(2, 12)]
+    assert [item.rank for item in response.results] == list(range(1, 11))
+
+
 def _service(
     search: _Search,
     *,

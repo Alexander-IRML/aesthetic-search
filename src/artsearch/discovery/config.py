@@ -7,6 +7,8 @@ import tomllib
 
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+from artsearch.discovery.learning.config import LearningConfig
+
 
 class DiscoverySourceConfig(BaseModel):
     manual_seeds: bool = True
@@ -183,6 +185,21 @@ class DiscoveryRetentionConfig(BaseModel):
         return value
 
 
+class CurationLoopConfig(BaseModel):
+    refresh_every_discoveries: int = Field(default=100, ge=1)
+    latest_posts_per_artist: int = Field(default=5, ge=1, le=100)
+    revisit_artists: int = Field(default=20, ge=0, le=100)
+    request_budget_per_artist: int = Field(default=200, ge=1, le=2000)
+    media_budget_per_artist: int = Field(default=500, ge=1, le=5000)
+    tasks_per_artist: int = Field(default=100, ge=1, le=1000)
+    refresh_max_pages: int = Field(default=3, ge=1, le=20)
+    cycle_delay_seconds: float = Field(default=60, ge=1)
+    idle_delay_seconds: float = Field(default=300, ge=1)
+    max_job_seconds: int = Field(default=3600, ge=60, le=14400)
+    max_session_seconds: int = Field(default=21600, ge=60, le=86400)
+    minimum_free_disk_bytes: int = Field(default=2_000_000_000, ge=0)
+
+
 class DiscoveryConfig(BaseModel):
     version: str = "1.0.0"
     sources: DiscoverySourceConfig = Field(default_factory=DiscoverySourceConfig)
@@ -191,6 +208,8 @@ class DiscoveryConfig(BaseModel):
     scoring: DiscoveryScoreConfig = Field(default_factory=DiscoveryScoreConfig)
     safety: DiscoverySafetyConfig = Field(default_factory=DiscoverySafetyConfig)
     retention: DiscoveryRetentionConfig = Field(default_factory=DiscoveryRetentionConfig)
+    curation: CurationLoopConfig = Field(default_factory=CurationLoopConfig)
+    learning: LearningConfig = Field(default_factory=LearningConfig)
     config_hash: str = ""
 
     @field_validator("version")
@@ -219,6 +238,7 @@ def override_discovery_limits(
     max_tasks: int | None = None,
     max_depth: int | None = None,
     request_budget: int | None = None,
+    task_lease_seconds: int | None = None,
 ) -> DiscoveryConfig:
     """Return a re-hashed run configuration after explicit CLI/DAG overrides."""
 
@@ -230,6 +250,7 @@ def override_discovery_limits(
             "max_tasks_per_run": max_tasks,
             "max_depth": max_depth,
             "max_api_requests_per_run": request_budget,
+            "task_lease_seconds": task_lease_seconds,
         }.items()
         if value is not None
     }

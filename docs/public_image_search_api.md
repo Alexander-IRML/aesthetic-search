@@ -24,17 +24,24 @@ behind a private service boundary later without changing the frontend contract.
 2. `POST /api/search-by-image` accepts one multipart `image`, an opaque browser
    `session_key`, four optional coordinate-half weights, and an optional stable
    `artist_id` scope.
-3. The API streams with a hard byte cap. Pillow verification, EXIF orientation,
+3. The Worker and API enforce whole-request byte caps, including chunked bodies,
+   before multipart parsing. The API accepts one file and six unique optional
+   fields; it rejects extra files, duplicate fields and slow uploads. Four requests
+   per process may be admitted through upload, decode, inference and response at
+   once; excess requests receive retryable 503s. Pillow verification, EXIF orientation,
    and RGB conversion run outside the ASGI event loop; JPEG/PNG/WebP MIME,
    animation, pixel-count, and decompression-bomb checks still apply.
 4. A bounded model executor produces normalized CLIP subject and CSD style
    vectors with the exact model revisions used by the active corpus collection.
-   Each hosted shard has one model owner and a 24-request bounded waiting room.
+   Each hosted shard has one model owner. Its internal 24-request waiting room
+   is additionally constrained by the four-request public admission cap.
 5. The model slot is released before the API asynchronously asks Qdrant to
    retrieve each named vector and combine the recall
    lists with server-side reciprocal-rank fusion and catalog policy filters. Up
    to 100 fused candidates are retained as reproducible ranking evidence.
-6. The API asynchronously enriches result IDs from PostgreSQL in production,
+6. The API asynchronously checks all candidate IDs against the canonical
+   `catalog.serving_artworks` eligibility/exclusion view, removes suppressed
+   results, backfills from the remaining candidates, then enriches from PostgreSQL,
    converting object keys into CDN URLs and attaching bounded Bluesky post and
    alt text when available. Development SQLite calls run in a thread adapter.
 7. The API starts the query telemetry record concurrently with inference, then
@@ -51,8 +58,32 @@ behind a private service boundary later without changing the frontend contract.
     applies an exact metadata filter before CLIP/CSD fusion.
 11. At page load, a best-effort visit beacon records an HMAC-SHA256 digest of
     the canonical source IP in session metadata. Raw IP addresses are not
-    persisted. The beacon also starts that visitor's assigned model shard,
-    giving it time to warm before an image is selected.
+    persisted by application telemetry. Visits, feedback and reports write through
+    Neon's HTTP driver at the edge. They never start the model shard.
+
+The edge `/health/edge` and `/health/live` endpoints are lightweight. Public
+`/health/ready` and `/api/runtime-status` inspect container state without starting
+it; cold readiness is 503. Public `/docs` and `/openapi.json` are not forwarded.
+`ARTSEARCH_SEARCH_ENABLED=false` pauses search and the assistant at the edge.
+
+## Reports and Privacy
+
+The result menu includes **Report / removal**. `POST /api/report-image` accepts
+JSON fields `artwork_id`, `request_type` (`report`, `artist_opt_out`, or
+`source_deletion`), `reason` (up to 2,000 characters), and optional `contact`
+(up to 200 characters). The hosted Worker returns 202 with a request ID after
+persisting a moderation request. Reporting never automatically deletes artwork.
+The endpoint is provided by the hosted Worker, not standalone FastAPI development
+mode. Operator approval and cleanup are documented in the deployment runbook.
+
+The public policy names **myshkin_25 on Discord** for removals and privacy questions.
+It explains non-retention of uploaded query images, 30-day application search and
+feedback retention, pseudonymous visitor counts, separately managed provider logs,
+optional Workers AI summaries, and the possibility of adult/upsetting results.
+An edge cron prunes old queries and interactions even in active sessions. Reports
+and minimal exclusion/audit records are not search telemetry and remain for handling
+requests and preventing re-ingestion. R2 delivery checks current catalog eligibility
+on every request and uses `private, no-store`; a database failure fails closed.
 
 Qdrant recommends named-vector prefetch plus top-level RRF for
 [multi-representation hybrid queries](https://qdrant.tech/documentation/search/hybrid-queries/).

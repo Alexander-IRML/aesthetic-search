@@ -185,6 +185,44 @@
     </section>
   </main>
 
+  <details class="alpha-policy">
+    <summary>Alpha privacy, content &amp; reporting</summary>
+    <p>Query images are processed temporarily for search and are not kept in the corpus.
+      Search timings, model versions, returned result IDs and feedback are retained for
+      30 days. A browser session key and a keyed IP hash help measure usage; the
+      application does not store raw IP addresses in this telemetry.</p>
+    <p>Cloudflare and our infrastructure providers also process requests and may keep
+      operational logs under their own policies. The optional assistant sends your message
+      and returned source metadata to Cloudflare Workers AI, not your uploaded image.</p>
+    <p>This is an experimental art search, not a verified SFW collection. Adult or upsetting
+      content may slip through source moderation. Attribution is not permission to reuse art.</p>
+    <p>Use Report on a result for a content concern, artist opt-out or deleted source.
+      Reports are reviewed before removal and retained as a restricted moderation audit.
+      For artist-wide removal or privacy questions, contact <strong>myshkin_25 on Discord</strong>.
+      Include the result or artist link; never send passwords or API keys.</p>
+  </details>
+
+  <dialog id="report-dialog" aria-labelledby="report-title">
+    <form id="report-form" class="report-form">
+      <h2 id="report-title">Report artwork</h2>
+      <input type="hidden" name="artwork_id">
+      <label>Reason
+        <select name="request_type">
+          <option value="report">Content concern</option>
+          <option value="artist_opt_out">I am the artist; remove my work</option>
+          <option value="source_deletion">Original post was deleted</option>
+        </select>
+      </label>
+      <label>Details <textarea name="reason" maxlength="2000" required></textarea></label>
+      <label>Contact (optional) <input name="contact" maxlength="200" autocomplete="off"></label>
+      <p id="report-status" role="status" aria-live="polite"></p>
+      <div class="report-actions">
+        <button type="button" id="close-report">Close</button>
+        <button type="submit" id="send-report">Send report</button>
+      </div>
+    </form>
+  </dialog>
+
   <footer class="statusbar" aria-live="polite">
     <span id="status-message">READY</span>
     <span id="query-id">QUERY --------</span>
@@ -223,6 +261,7 @@
           </div>
           <span class="feedback-status" role="status" aria-live="polite"></span>
         </div>
+        <button class="report-button quiet-button" type="button">Report artwork</button>
       </div>
     </article>
   </template>

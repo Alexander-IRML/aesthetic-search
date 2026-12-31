@@ -127,20 +127,31 @@ remain enabled.
 
 ## Stream-Day Check
 
-The profile can admit 75 image searches across all shards: three active model
-owners plus 72 bounded waiters. It does not run 75 inferences concurrently. At
-the observed warm CSD speed, a roughly even 20-to-50-person one-query burst
-should drain over about one or two minutes; a single NAT or a slower model host
-can concentrate or extend that queue. Treat this as an engineering estimate
-until a real hosted load test confirms p95 and error rate.
+The public API admits four in-flight upload/search requests per shard (at most
+twelve with perfectly balanced traffic). Each shard still has one model owner;
+excess requests receive a retryable 503. The internal inference queue's larger
+limit is not the effective public burst capacity. A single NAT can concentrate
+traffic on one shard. Measure a hosted burst before promising 20-to-50-user capacity.
 
-Before sharing the link, deploy the profile, open the page from a few distinct
-networks to warm all likely shards, confirm `/api/runtime-status` is green, and
+Before sharing the link, deploy the profile, make an explicit test search from
+the intended network, confirm `/api/runtime-status` is green, and
 watch Container, Neon, and Qdrant usage. After the event, set `max_instances`
 back to `1` if the larger burst envelope is no longer needed.
 
-The Worker exposes only the frontend, approved R2 media, health endpoints, API
-documentation, image search, result feedback, and the bounded retrieval
+The Worker exposes only the frontend, approved R2 media, health endpoints,
+image search, result feedback, image reporting, and the bounded retrieval
 assistant. Unknown routes return at the edge without waking the Container. Do
 not put `DATABASE_DIRECT_URL`, R2 S3 write credentials, Bluesky credentials,
 local corpus files, or model tokens in Worker secrets.
+
+Visits and feedback write through Neon's HTTP driver; they do not warm a model.
+Health probes inspect state without starting a container. Only an image search
+wakes ML. Public API documentation routes are disabled. The edge checks media
+eligibility in PostgreSQL before R2 delivery and sends `private, no-store` so
+approved removals are not served from a newly cached response.
+
+The daily edge cron prunes 30-day application telemetry without waking ML.
+`ARTSEARCH_SEARCH_ENABLED=false` stops search and assistant starts at the edge;
+redeploy after changing it. Reports remain available. See the
+[alpha runbook](../../docs/alpha_deployment_runbook.md#alpha-hardening-operations)
+for removal cleanup, reconciliation and billing-alert responsibilities.

@@ -7,7 +7,7 @@ import json
 from typing import Any
 import uuid
 
-from sqlalchemy import Engine, and_, case, func, insert, or_, select, update
+from sqlalchemy import Engine, and_, case, func, insert, or_, select, text, update
 from sqlalchemy.dialects.postgresql import insert as postgresql_insert
 
 from artsearch.artwork_filter.enums import FilterDecision
@@ -257,10 +257,15 @@ class DiscoveryRepository:
         safety_state: SafetyState,
     ) -> None:
         with self.engine.begin() as connection:
-            previous = connection.execute(
-                select(discovery_creators.c.state).where(discovery_creators.c.did == profile.did)
-            ).scalar_one_or_none()
-            self._upsert_creator(connection, profile, depth=0, safety_state=safety_state)
+            existing = connection.execute(
+                select(discovery_creators.c.state, discovery_entities.c.minimum_depth)
+                .outerjoin(discovery_entities,
+                           discovery_entities.c.entity_id == graph_entity_id(GraphEntityType.CREATOR, profile.did))
+                .where(discovery_creators.c.did == profile.did)
+            ).first()
+            previous = existing.state if existing else None
+            depth = int(existing.minimum_depth or 0) if existing else 0
+            self._upsert_creator(connection, profile, depth=depth, safety_state=safety_state)
             if previous == CreatorState.DELETED.value:
                 target = CreatorState.DELETED
             elif previous == CreatorState.BLOCKED.value or safety_state == SafetyState.BLOCKED:
@@ -287,6 +292,7 @@ class DiscoveryRepository:
                         else safety_state.value
                     ),
                     profile_fetched_at=func.now(),
+                    minimum_depth=depth,
                 )
             )
             self._append_event(
@@ -656,6 +662,7 @@ class DiscoveryRepository:
         lease_seconds: int,
         campaign_id: uuid.UUID | None = None,
         prefer_high_priority: bool = True,
+        expansion_seed_dids: set[str] | None = None,
     ) -> list[FrontierTask]:
         eligible = select(discovery_frontier_tasks.c.task_id).where(
             or_(
@@ -671,6 +678,11 @@ class DiscoveryRepository:
         )
         if campaign_id is not None:
             eligible = eligible.where(discovery_frontier_tasks.c.campaign_id == campaign_id)
+        if expansion_seed_dids is not None:
+            eligible = eligible.where(or_(
+                discovery_frontier_tasks.c.action == ExpansionAction.SAMPLE_CREATOR_MEDIA.value,
+                discovery_frontier_tasks.c.payload["did"].astext.in_(expansion_seed_dids),
+            ))
         eligible = (
             eligible.order_by(
                 (
@@ -719,6 +731,18 @@ class DiscoveryRepository:
             )
             return bool(result.rowcount)
 
+    def release_task(self, task_id: uuid.UUID, worker_id: str) -> bool:
+        """An operator pause returns work without consuming a failure attempt."""
+        with self.engine.begin() as connection:
+            result = connection.execute(update(discovery_frontier_tasks).where(
+                discovery_frontier_tasks.c.task_id == task_id,
+                discovery_frontier_tasks.c.status == FrontierStatus.LEASED.value,
+                discovery_frontier_tasks.c.locked_by == worker_id,
+            ).values(status=FrontierStatus.PENDING.value, run_after=func.now(),
+                     attempts=func.greatest(discovery_frontier_tasks.c.attempts - 1, 0),
+                     locked_at=None, locked_until=None, locked_by=None))
+            return bool(result.rowcount)
+
     def fail_task(
         self,
         task_id: uuid.UUID,
@@ -736,7 +760,7 @@ class DiscoveryRepository:
                     discovery_frontier_tasks.c.task_id == task_id,
                     discovery_frontier_tasks.c.status == FrontierStatus.LEASED.value,
                     discovery_frontier_tasks.c.locked_by == worker_id,
-                )
+                ).with_for_update()
             ).one_or_none()
             if row is None:
                 raise ValueError("frontier task is not leased by this worker")
@@ -892,7 +916,7 @@ class DiscoveryRepository:
                     select(discovery_removal_requests).where(
                         discovery_removal_requests.c.request_id == request_id,
                         discovery_removal_requests.c.status == "open",
-                    )
+                    ).with_for_update()
                 )
                 .mappings()
                 .one_or_none()
@@ -911,6 +935,13 @@ class DiscoveryRepository:
             )
             self._mark_deleted(
                 connection, str(request["subject_type"]), str(request["subject_key"])
+            )
+            connection.execute(
+                text("""
+                    UPDATE catalog.artworks a SET demo_eligible = false, updated_at = now()
+                    WHERE catalog.artwork_matches_subject(a, :subject_type, :subject_key)
+                """),
+                {"subject_type": request["subject_type"], "subject_key": request["subject_key"]},
             )
             idempotency_key = stable_key(
                 "discovery-removal-v1",
@@ -1163,6 +1194,62 @@ class DiscoveryRepository:
         )
         with self.engine.connect() as connection:
             return [dict(row) for row in connection.execute(statement).mappings()]
+
+    def curation_inventory(self) -> dict[str, Any]:
+        """Untruncated roster for scheduling; the dashboard graph has a separate UI cap."""
+        expanded_did = discovery_frontier_tasks.c.payload["did"].astext
+        expanded = (
+            select(
+                expanded_did.label("did"),
+                func.max(discovery_frontier_tasks.c.completed_at).label("expanded_at"),
+            )
+            .where(
+                discovery_frontier_tasks.c.action.in_([
+                    ExpansionAction.EXPAND_OUTBOUND_FOLLOWS.value,
+                    ExpansionAction.EXPAND_SUGGESTED_FOLLOWS.value,
+                ]),
+                discovery_frontier_tasks.c.status == FrontierStatus.COMPLETED.value,
+            )
+            .group_by(expanded_did)
+            .subquery()
+        )
+        excluded = select(discovery_exclusions.c.exclusion_id).where(
+            discovery_exclusions.c.subject_type == "creator",
+            discovery_exclusions.c.subject_key == discovery_creators.c.did,
+            discovery_exclusions.c.active.is_(True),
+            discovery_exclusions.c.scope.in_(["all", "discovery", "publication"]),
+            or_(discovery_exclusions.c.expires_at.is_(None),
+                discovery_exclusions.c.expires_at > func.now()),
+        ).exists()
+        statement = select(
+            discovery_creators.c.did,
+            discovery_creators.c.state,
+            discovery_creators.c.safety_state,
+            discovery_creators.c.creator_score,
+            discovery_creators.c.score_components,
+            discovery_creator_profiles.c.sampled_media,
+            func.coalesce(discovery_entities.c.minimum_depth,
+                          discovery_creators.c.minimum_depth).label("depth"),
+            expanded.c.expanded_at,
+            excluded.label("excluded"),
+        ).select_from(discovery_creators).outerjoin(
+            discovery_entities,
+            and_(discovery_entities.c.canonical_ref == discovery_creators.c.did,
+                 discovery_entities.c.entity_type == GraphEntityType.CREATOR.value),
+        ).outerjoin(expanded, expanded.c.did == discovery_creators.c.did).outerjoin(
+            discovery_creator_profiles, discovery_creator_profiles.c.did == discovery_creators.c.did,
+        )
+        new_dids = select(func.count(func.distinct(discovery_pipeline_events.c.entity_id))).where(
+            discovery_pipeline_events.c.entity_type == GraphEntityType.CREATOR.value,
+            discovery_pipeline_events.c.to_state == CreatorState.DISCOVERED.value,
+            discovery_pipeline_events.c.reason != "discovered.manual_seed",
+            discovery_pipeline_events.c.reason.like("discovered.%"),
+        )
+        with self.engine.connect() as connection:
+            return {
+                "nodes": [dict(row) for row in connection.execute(statement).mappings()],
+                "discovered_total": int(connection.execute(new_dids).scalar_one()),
+            }
 
     def creator_graph_nodes(self, *, limit: int = 5000) -> list[dict[str, Any]]:
         """Return bounded creator nodes needed by the local corpus-map dashboard."""

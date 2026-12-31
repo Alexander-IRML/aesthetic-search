@@ -27,6 +27,7 @@ from artsearch.bluesky.roster import read_actor_roster
 from artsearch.bluesky.state import SQLiteBlueskyIntakeStateStore, rotated_roster
 from artsearch.bluesky_pipeline import BlueskyArtworkPipeline, PipelineSummary
 from artsearch.ingest.config import AppConfig, load_config
+from artsearch.progress import ProgressReporter, WorkPaused
 
 
 DEFAULT_BLUESKY_CONFIG = "configs/bluesky.default.toml"
@@ -62,6 +63,9 @@ def main() -> None:
     args = parser.parse_args()
     try:
         summary = asyncio.run(_run(args))
+    except WorkPaused:
+        print(json.dumps({"paused": True}))
+        raise SystemExit(75)
     except (ArtworkFilterError, BlueskyAPIError, OSError, ValueError) as exc:
         parser.error(str(exc))
     print(json.dumps(summary.to_dict(), sort_keys=True))
@@ -70,6 +74,8 @@ def main() -> None:
 
 
 def _add_pipeline_args(parser: argparse.ArgumentParser, *, collection: bool) -> None:
+    parser.add_argument("--progress-path", type=Path)
+    parser.add_argument("--pause-file", type=Path)
     parser.add_argument("--bluesky-config", default=DEFAULT_BLUESKY_CONFIG)
     parser.add_argument("--filter-config", default=DEFAULT_FILTER_CONFIG)
     parser.add_argument("--prompt-config", default=DEFAULT_PROMPTS)
@@ -96,6 +102,10 @@ def _add_pipeline_args(parser: argparse.ArgumentParser, *, collection: bool) -> 
         parser.add_argument("--limit", type=int)
         parser.add_argument("--feed-filter")
         parser.add_argument(
+            "--latest-posts", type=_positive_int,
+            help="Check this many newest own posts, ignoring high-water marks and skipping settled media.",
+        )
+        parser.add_argument(
             "--max-candidates-per-actor",
             type=_positive_int,
             help="Stop after this many source-image candidates from each actor.",
@@ -121,6 +131,9 @@ def _add_pipeline_args(parser: argparse.ArgumentParser, *, collection: bool) -> 
 
 
 async def _run(args: argparse.Namespace) -> PipelineSummary:
+    reporter = ProgressReporter(getattr(args, "progress_path", None), getattr(args, "pause_file", None))
+    reporter.emit("starting", "Validating intake configuration.")
+    reporter.checkpoint()
     bluesky_config = load_bluesky_config(args.bluesky_config)
     filter_config = load_artwork_filter_config(args.filter_config)
     app_config = load_config(args.app_config)
@@ -140,6 +153,7 @@ async def _run(args: argparse.Namespace) -> PipelineSummary:
         prompt_config=args.prompt_config,
         decision_store=decision_store,
         deterministic_only=args.deterministic_only,
+        progress=reporter,
     )
     router = CorpusRouter(
         filter_config,
@@ -158,10 +172,16 @@ async def _run(args: argparse.Namespace) -> PipelineSummary:
             service=service,
             router=router,
             corpus_store=corpus_store,
+            reporter=reporter,
         )
         decision_store.commit(allow_empty=True)
         completed = True
+        reporter.emit("job_completed", "Artist scan checkpointed.")
         return summary
+    except WorkPaused:
+        decision_store.commit(allow_empty=True)
+        completed = True
+        raise
     finally:
         if not completed:
             decision_store.abort()
@@ -178,7 +198,9 @@ async def _run_configured_pipeline(
     service: ArtworkFilterService,
     router: CorpusRouter,
     corpus_store: ArtworkFilterCorpusStore,
+    reporter: ProgressReporter | None = None,
 ) -> PipelineSummary:
+    reporter = reporter or ProgressReporter()
     if args.command == "process-jsonl":
         pipeline = BlueskyArtworkPipeline(service, router, corpus_store)
         return await pipeline.process_jsonl(
@@ -200,6 +222,8 @@ async def _run_configured_pipeline(
         router,
         corpus_store,
         candidate_store=candidate_store,
+        progress=reporter,
+        cooperative_pause=True,
     )
     actors = [args.actor] if args.command == "run-author" else read_actor_roster(args.actors_file)
     if not actors:
@@ -211,10 +235,11 @@ async def _run_configured_pipeline(
     settings = _collection_settings(bluesky_config, args)
     candidate_target = args.max_candidates or 0
     summary = PipelineSummary(candidate_target=candidate_target)
+    latest_posts = getattr(args, "latest_posts", None)
     skip_candidate_keys = (
-        pipeline.completed_candidate_keys(decisions_path) if args.resume else set()
+        pipeline.completed_candidate_keys(decisions_path) if args.resume and not latest_posts else set()
     )
-    incremental = not bool(args.no_incremental)
+    incremental = not bool(args.no_incremental) and not latest_posts
     state_store = SQLiteBlueskyIntakeStateStore(app_config.database_path) if incremental else None
     roster_key: str | None = None
     if (
@@ -228,8 +253,10 @@ async def _run_configured_pipeline(
         actor_entries = list(enumerate(actors))
 
     try:
-        async with BlueskyClient(bluesky_config) as client:
+        async with BlueskyClient(bluesky_config, progress=reporter) as client:
             for actor_index, actor in actor_entries:
+                reporter.checkpoint()
+                reporter.emit("checking_posts", "Checking the artist's latest posts.", actor=actor)
                 if candidate_target and summary.candidates >= candidate_target:
                     summary.budget_reached = 1
                     break
@@ -245,6 +272,8 @@ async def _run_configured_pipeline(
                     continue
                 summary.actors_started += 1
                 actor_summary = PipelineSummary()
+                if latest_posts:
+                    skip_candidate_keys = corpus_store.completed_source_keys(actor)
                 actor_state = state_store.actor_state(actor) if state_store is not None else None
                 progress = AuthorScanProgress(
                     newest_post_uri=(
@@ -266,6 +295,8 @@ async def _run_configured_pipeline(
                             actor_state.high_water_post_uri if actor_state is not None else None
                         ),
                         progress=progress,
+                        latest_posts=latest_posts,
+                        reporter=reporter,
                     ):
                         yield candidate
 
@@ -291,6 +322,13 @@ async def _run_configured_pipeline(
                         break
                     continue
 
+                if latest_posts and progress.own_posts_seen < latest_posts and not progress.feed_exhausted:
+                    actor_summary.actor_errors += 1
+                    print(
+                        f"{actor}: scan page limit reached before checking {latest_posts} own posts",
+                        file=sys.stderr,
+                    )
+
                 if state_store is not None:
                     initial_scan = actor_state is not None and not actor_state.high_water_post_uri
                     scan_complete = bool(
@@ -311,12 +349,13 @@ async def _run_configured_pipeline(
                     else:
                         summary.actors_backlogged += 1
 
-                checkpoint_store.mark_completed(
-                    key=checkpoint_key,
-                    actor=actor,
-                    candidate_count=actor_summary.candidates,
-                    settings=settings,
-                )
+                if not actor_summary.has_errors:
+                    checkpoint_store.mark_completed(
+                        key=checkpoint_key,
+                        actor=actor,
+                        candidate_count=actor_summary.candidates,
+                        settings=settings,
+                    )
                 actor_summary.actors_completed += 1
                 actor_summary.actors_quota_reached += int(progress.candidate_limit_reached)
                 summary.merge(actor_summary)
@@ -341,7 +380,7 @@ async def _run_configured_pipeline(
 
 
 def _collection_settings(config: BlueskyConfig, args: argparse.Namespace) -> dict[str, object]:
-    return {
+    settings: dict[str, object] = {
         "base_url": config.api.base_url,
         "max_pages": args.max_pages if args.max_pages is not None else config.api.max_pages,
         "limit": args.limit if args.limit is not None else config.api.page_limit,
@@ -349,6 +388,9 @@ def _collection_settings(config: BlueskyConfig, args: argparse.Namespace) -> dic
         "max_candidates_per_actor": args.max_candidates_per_actor,
         "moderation": config.moderation.model_dump(mode="json"),
     }
+    if getattr(args, "latest_posts", None):
+        settings["latest_posts"] = args.latest_posts
+    return settings
 
 
 def _advance_roster(

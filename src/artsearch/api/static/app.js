@@ -19,6 +19,29 @@ const queryId = document.querySelector("#query-id");
 const indexVersion = document.querySelector("#index-version");
 const latency = document.querySelector("#latency");
 const resultTemplate = document.querySelector("#result-template");
+const reportDialog = document.querySelector("#report-dialog");
+const reportForm = document.querySelector("#report-form");
+const reportStatus = document.querySelector("#report-status");
+const sendReport = document.querySelector("#send-report");
+document.querySelector("#close-report").addEventListener("click", () => reportDialog.close());
+reportForm.addEventListener("submit", async (event) => {
+  event.preventDefault();
+  sendReport.disabled = true;
+  reportStatus.textContent = "Sending...";
+  try {
+    const response = await fetch("/api/report-image", {
+      method: "POST", headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(Object.fromEntries(new FormData(reportForm))),
+      signal: AbortSignal.timeout(15000),
+    });
+    const payload = await response.json();
+    if (!response.ok) throw new Error(payload.error?.message || "Report could not be sent.");
+    reportStatus.textContent = `Received for review. Reference: ${payload.request_id}`;
+  } catch (error) {
+    reportStatus.textContent = `${error.message} You can also contact myshkin_25 on Discord.`;
+    sendReport.disabled = false;
+  }
+});
 const assistantPanel = document.querySelector("#assistant-panel");
 const assistantTranscript = document.querySelector("#assistant-transcript");
 const assistantForm = document.querySelector("#assistant-form");
@@ -237,6 +260,13 @@ function renderResults(payload, trace) {
     card.querySelector(".result-rank").textContent = String(result.rank).padStart(2, "0");
     card.querySelector(".artist-name").textContent = result.artist_name;
     card.querySelector(".content-class").textContent = result.content_class.replaceAll("_", " ");
+    card.querySelector(".report-button").addEventListener("click", () => {
+      reportForm.reset();
+      reportForm.elements.artwork_id.value = result.artwork_id;
+      reportStatus.textContent = "";
+      sendReport.disabled = false;
+      reportDialog.showModal();
+    });
     const source = card.querySelector(".source-link");
     if (result.source_url) {
       source.href = result.source_url;

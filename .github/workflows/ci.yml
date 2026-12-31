@@ -139,6 +139,14 @@ jobs:
           artsearch-postgres --config configs/production.docker.toml upgrade
           artsearch-postgres --config configs/production.docker.toml status --direct
 
+      - name: Exercise publication policy and retention on a disposable database
+        env:
+          ARTSEARCH_TEST_DATABASE_URL: postgresql://artsearch:artsearch-ci-only@127.0.0.1:5432/artsearch_test
+        run: |
+          python -m pip install pytest
+          python -c 'import os, psycopg; c=psycopg.connect(os.environ["DATABASE_URL"], autocommit=True); c.execute("CREATE DATABASE artsearch_test"); c.close()'
+          python -m pytest -q tests/postgres/test_publication_policy.py
+
   worker:
     name: Cloudflare Worker contract
     runs-on: ubuntu-latest
@@ -164,6 +172,9 @@ jobs:
 
       - name: Generate bindings and type-check
         run: npm run check
+
+      - name: Exercise request routing without provider calls
+        run: npm test
 
       - name: Verify generated bindings are current
         run: git diff --exit-code -- worker-configuration.d.ts

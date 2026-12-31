@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import random
 import shutil
 import sqlite3
 import subprocess
@@ -20,16 +21,19 @@ from urllib.parse import urlparse
 
 from artsearch.bluesky.state import SQLiteBlueskyIntakeStateStore
 from artsearch.discovery.repository import DiscoveryRepository
+from artsearch.discovery.config import CurationLoopConfig, load_discovery_config
+from artsearch.discovery.learning.service import AcquisitionLearner
 from artsearch.ingest.config import load_config
+from artsearch.monitoring.curation_loop import (
+    ControlLease, CorpusControlConflictError, CurationLoop, CurationStep,
+)
 from artsearch.postgres.database import build_engine
 from artsearch.production.config import load_production_config
+from artsearch.progress import WorkPaused, read_progress
+from artsearch.monitoring.control_worker import DetachedControl, age, locked
 
 
 CommandRunner = Callable[[Sequence[str], Path, Path, Path], int]
-
-
-class CorpusControlConflictError(RuntimeError):
-    """Raised when an operator starts a job while another one is active."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -53,6 +57,7 @@ class CorpusControlService:
         discovery_config_path: Path = Path("configs/discovery.default.toml"),
         on_write: Callable[[], None] | None = None,
         command_runner: CommandRunner | None = None,
+        worker_mode: bool = False,
     ) -> None:
         self.app_config_path = Path(app_config_path)
         self.app = load_config(self.app_config_path)
@@ -68,6 +73,20 @@ class CorpusControlService:
         self._lock = Lock()
         self._admission_lock = Lock()
         self._job: dict[str, Any] | None = self._recover_latest_job()
+        self._learner: AcquisitionLearner | None = None
+        self.loop = CurationLoop(
+            self.control_root,
+            inventory=self._curation_inventory,
+            execute=self._execute_curation_step,
+            config=self._curation_config,
+        )
+        self.detached = None if worker_mode or command_runner is not None else DetachedControl(
+            self.control_root, self.app.root_dir,
+            {key: str(getattr(self, key).resolve()) for key in (
+                "app_config_path", "filter_config_path", "prompt_config_path",
+                "production_config_path", "bluesky_config_path", "discovery_config_path",
+            )},
+        )
 
     def graph(self) -> dict[str, Any]:
         inventory = self._inventory()
@@ -83,6 +102,26 @@ class CorpusControlService:
         return payload
 
     def status(self) -> dict[str, Any]:
+        if self.detached is not None:
+            status = self.detached.status()
+            # Older one-shot API jobs share the writer lock but have no supervisor.
+            # Keep their durable status visible without replacing a live loop's state.
+            if status["loop"]["state"] != "starting" and not locked(self.control_root / "worker"):
+                job = self._recover_latest_job()
+                published = status.get("job") or {}
+                if (job and job.get("kind") in {"refresh", "expand"}
+                        and job["created_at"] >= published.get("created_at", "")):
+                    active = job["state"] in {"queued", "running"}
+                    pausing = active and (self.control_root / "pause.request").exists()
+                    state = "pausing" if pausing else "running" if active else "failed" if job["state"] in {"failed", "interrupted"} else "paused"
+                    progress = read_progress(self.jobs_root / job["job_id"] / "progress.json")
+                    status.update(
+                        job=job, active=active, worker_stale=False, progress_stalled=False,
+                        loop={"state": state, "active": active, "message": job["message"]},
+                        progress=progress, heartbeat_age_seconds=None,
+                        last_progress_age_seconds=age(progress.get("updated_at")),
+                    )
+            return status
         with self._lock:
             job = dict(self._job) if self._job is not None else None
         if job is not None and job.get("state") in {"queued", "running"}:
@@ -92,7 +131,173 @@ class CorpusControlService:
                     max(0.0, (datetime.now(timezone.utc) - started).total_seconds()),
                     1,
                 )
-        return {"active": bool(job and job.get("state") in {"queued", "running"}), "job": job}
+        loop = self.loop.status()
+        return {
+            "active": bool(job and job.get("state") in {"queued", "running"}) or loop["active"],
+            "job": job, "loop": loop,
+        }
+
+    def resume(self, command_id: str | None = None) -> dict[str, Any]:
+        if self.detached is not None:
+            self._curation_config()
+            return self.detached.request("resume", command_id)
+        with self._admission_lock:
+            if not self.loop.active:
+                self._job = self._recover_latest_job()
+                self._ensure_job_slot()
+            self.loop.resume()
+        return self.status()
+
+    def pause(self, command_id: str | None = None) -> dict[str, Any]:
+        if self.detached is not None:
+            return self.detached.request("pause", command_id)
+        self.loop.pause()
+        return self.status()
+
+    def close(self) -> None:
+        if self.detached is None:
+            self.loop.close()
+
+    def _curation_config(self) -> CurationLoopConfig:
+        production = load_production_config(self.production_config_path)
+        if not production.postgres.enabled:
+            raise ValueError("Continuous curation requires PostgreSQL discovery.")
+        config = load_discovery_config(self.discovery_config_path)
+        if self.detached is None and self.command_runner is _run_command:
+            self.loop.learning = self.learning()
+        if not config.sources.manual_seeds or not (
+            config.sources.outbound_follows or config.sources.suggested_follows
+        ):
+            raise ValueError("Continuous curation requires manual seeds and a social expansion source.")
+        return config.curation
+
+    def learning(self) -> AcquisitionLearner:
+        with self._lock:
+            if self._learner is None:
+                config = load_discovery_config(self.discovery_config_path).learning
+                self._learner = AcquisitionLearner(self.control_root / "learning", config)
+            return self._learner
+
+    def _curation_inventory(self) -> dict[str, Any]:
+        with sqlite3.connect(self.app.database_path) as connection:
+            connection.row_factory = sqlite3.Row
+            rows = connection.execute(
+                """
+                SELECT a.artist_id, a.source_url, MAX(d.author_did) AS did,
+                       COUNT(DISTINCT aw.artwork_id) AS corpus_count
+                  FROM artists a JOIN artworks aw ON aw.artist_id = a.artist_id
+                  LEFT JOIN artwork_filter_routes r ON r.artwork_id = aw.artwork_id
+                  LEFT JOIN artwork_filter_decisions d ON d.decision_key = r.decision_key
+                 WHERE a.source_platform = 'bluesky' OR aw.source_platform = 'bluesky'
+                 GROUP BY a.artist_id, a.source_url
+                """
+            ).fetchall()
+        corpus = {
+            str(row["did"] or _handle_from_profile_url(row["source_url"])) for row in rows
+        } - {""}
+        corpus_counts = {
+            str(row["did"] or _handle_from_profile_url(row["source_url"])): int(row["corpus_count"])
+            for row in rows
+        }
+        production = load_production_config(self.production_config_path)
+        engine = build_engine(production.postgres)
+        try:
+            result = DiscoveryRepository(engine).curation_inventory()
+        finally:
+            engine.dispose()
+        nodes = {row["did"]: {**row, "actor": row["did"]} for row in result["nodes"]}
+        for actor in corpus:
+            nodes.setdefault(actor, {
+                "actor": actor, "depth": 0, "state": "corpus", "safety_state": "allowed",
+                "excluded": False, "expanded_at": None,
+            })
+        artists = []
+        for actor, node in nodes.items():
+            node["corpus_count"] = corpus_counts.get(actor, 0)
+            eligible = (
+                not node["excluded"]
+                and node["safety_state"] == "allowed"
+                and (node["state"] == "qualified" or (
+                    actor in corpus and node["state"] in {"corpus", "hydrated", "discovered", "sampled"}
+                ))
+            )
+            node["eligible"] = eligible and actor.startswith("did:")
+            if eligible:
+                artists.append(actor)
+        return {"nodes": list(nodes.values()), "artists": artists,
+                "discovered_total": result["discovered_total"]}
+
+    def _execute_curation_step(
+        self, step: CurationStep, config: CurationLoopConfig,
+    ) -> dict[str, Any]:
+        job_id, job_dir = self._new_job(f"loop-{step.kind}")
+        if shutil.disk_usage(self.app.root_dir).free < config.minimum_free_disk_bytes:
+            raise RuntimeError("Local disk is below the curation free-space reserve. Free space before resuming.")
+        common = [
+            "--app-config", str(self.app_config_path.resolve()),
+            "--bluesky-config", str(self.bluesky_config_path),
+            "--filter-config", str(self.filter_config_path),
+            "--prompt-config", str(self.prompt_config_path),
+            "--progress-path", str(job_dir / "progress.json"),
+            "--pause-file", str(self.control_root / "pause.request"),
+            "--candidates-output", str(job_dir / "candidates.jsonl"),
+            "--decisions-output", str(job_dir / "decisions.jsonl"),
+        ]
+        if step.kind == "expand":
+            command = [
+                self._entry_point("artsearch-discovery"), "run", *common,
+                "--production-config", str(self.production_config_path),
+                "--discovery-config", str(self.discovery_config_path),
+                "--seed", step.actor, "--seed-depth", str(step.depth),
+                "--max-depth", str(step.depth + 1), "--seed-neighborhood-only",
+                "--trusted-seeds", "--manual-seeds-only",
+                "--campaign-name", f"curation-{job_id}",
+                "--worker-id", f"curation-{job_id}",
+                "--task-lease-seconds", str(config.max_job_seconds + 60),
+                "--request-budget", str(config.request_budget_per_artist),
+                "--creator-budget", "26",
+                "--media-budget", str(config.media_budget_per_artist),
+                "--max-tasks", str(config.tasks_per_artist),
+            ]
+        else:
+            command = [
+                self._entry_point("artsearch-bluesky-pipeline"), "run-author", *common,
+                "--actor", step.actor, "--latest-posts", str(config.latest_posts_per_artist),
+                "--feed-filter", "posts_with_replies", "--limit", "100",
+                "--max-pages", str(config.refresh_max_pages), "--no-review-download",
+                "--append-candidates", "--checkpoint", str(job_dir / "checkpoint.jsonl"),
+            ]
+        result = self._launch(
+            job_id, job_dir, f"loop-{step.kind}", command, step.model_dump(), background=False,
+        )["job"]
+        if result["state"] == "paused":
+            self.loop.pause()
+            raise WorkPaused()
+        if result["state"] not in {"succeeded", "partial"}:
+            raise RuntimeError(result["message"])
+        counters = read_progress(job_dir / "progress.json").get("counters", {})
+        samples = []
+        seen = 0
+        rng = random.Random(job_id)
+        decisions = job_dir / "decisions.jsonl"
+        if decisions.exists():
+            with decisions.open(encoding="utf-8") as handle:
+                for line in handle:
+                    value = json.loads(line)
+                    if value["decision"] not in {"accept", "review"}:
+                        continue
+                    seen += 1
+                    sample = {"candidate_id": value["candidate_id"], "decision": value["decision"],
+                              "predicted_class": value["predicted_class"]}
+                    if len(samples) < 8:
+                        samples.append(sample)
+                    else:
+                        index = rng.randrange(seen)
+                        if index < 8:
+                            samples[index] = sample
+        return {**(result["summary"] or {}), "partial_failure": result["state"] == "partial",
+                "job_id": job_id, "counters": counters, "samples": samples,
+                "sample_population": "accept_and_review", "sample_population_size": seen}
 
     def start_refresh(self, payload: dict[str, Any]) -> dict[str, Any]:
         max_new_images = _bounded_int(payload, "max_new_images", 500, 1, 5000)
@@ -470,6 +675,8 @@ class CorpusControlService:
         return job_id, job_dir
 
     def _ensure_job_slot(self) -> None:
+        if self.loop.active or (self.detached is not None and self.detached.status()["active"]):
+            raise CorpusControlConflictError("Pause continuous curation before starting a manual job.")
         with self._lock:
             if self._job is not None and self._job.get("state") in {"queued", "running"}:
                 raise CorpusControlConflictError(
@@ -483,7 +690,10 @@ class CorpusControlService:
         kind: str,
         command: list[str],
         parameters: dict[str, Any],
+        *,
+        background: bool = True,
     ) -> dict[str, Any]:
+        lease = ControlLease(self.control_root) if background else None
         now = datetime.now(timezone.utc).isoformat()
         job = {
             "job_id": job_id,
@@ -497,22 +707,40 @@ class CorpusControlService:
             "exit_code": None,
             "message": "Waiting for the background worker.",
         }
-        with self._lock:
-            if self._job is not None and self._job.get("state") in {"queued", "running"}:
-                raise CorpusControlConflictError(
-                    f"job {self._job['job_id']} is already {self._job['state']}"
-                )
-            self._job = job
-            self._write_job(job_dir, job)
-        Thread(
-            target=self._execute_job,
-            args=(job_dir, command),
-            name=f"artsearch-{kind}-{job_id}",
-            daemon=True,
-        ).start()
+        try:
+            if background:
+                (self.control_root / "pause.request").unlink(missing_ok=True)
+                command = [*command, "--progress-path", str(job_dir / "progress.json"),
+                           "--pause-file", str(self.control_root / "pause.request")]
+            with self._lock:
+                if self._job is not None and self._job.get("state") in {"queued", "running"}:
+                    raise CorpusControlConflictError(
+                        f"job {self._job['job_id']} is already {self._job['state']}"
+                    )
+                self._job = job
+                self._write_job(job_dir, job)
+        except BaseException:
+            if lease is not None:
+                lease.close()
+            raise
+        if background:
+            Thread(
+                target=self._execute_owned_job,
+                args=(job_dir, command, lease),
+                name=f"artsearch-{kind}-{job_id}",
+                daemon=True,
+            ).start()
+        else:
+            self._execute_job(job_dir, command)
         return self.status()
 
-    def _execute_job(self, job_dir: Path, command: list[str]) -> None:
+    def _execute_owned_job(self, job_dir: Path, command: list[str], lease: ControlLease) -> None:
+        try:
+            self._execute_job(job_dir, command, lease_fd=lease.handle.fileno())
+        finally:
+            lease.close()
+
+    def _execute_job(self, job_dir: Path, command: list[str], *, lease_fd: int | None = None) -> None:
         self._update_job(
             job_dir,
             state="running",
@@ -522,17 +750,23 @@ class CorpusControlService:
         stdout_path = job_dir / "stdout.json"
         stderr_path = job_dir / "job.log"
         try:
-            exit_code = self.command_runner(
-                command,
-                self.app.root_dir,
-                stdout_path,
-                stderr_path,
-            )
+            if self.command_runner is _run_command:
+                exit_code = _run_command(
+                    command, self.app.root_dir, stdout_path, stderr_path,
+                    lease_fd=lease_fd if lease_fd is not None else self.loop.lease_fd,
+                    timeout_seconds=load_discovery_config(self.discovery_config_path).curation.max_job_seconds,
+                )
+            else:
+                exit_code = self.command_runner(
+                    command, self.app.root_dir, stdout_path, stderr_path,
+                )
             summary = _read_command_summary(stdout_path)
-            state = "succeeded" if exit_code == 0 else "failed"
+            state = "succeeded" if exit_code == 0 else "paused" if exit_code == 75 else "partial" if exit_code == 1 and summary else "failed"
             message = (
                 "Job completed successfully."
                 if exit_code == 0
+                else "Paused at a safe checkpoint; unfinished work will be replayed." if exit_code == 75
+                else "Some source items failed; evidence retained and other artists can continue." if state == "partial"
                 else _tail(stderr_path) or f"Background command exited with code {exit_code}."
             )
             self._update_job(
@@ -584,12 +818,17 @@ class CorpusControlService:
         if not isinstance(value, dict):
             return None
         if value.get("state") in {"queued", "running"}:
+            try:
+                lease = ControlLease(self.control_root)
+            except CorpusControlConflictError:
+                return value
             value.update(
                 state="interrupted",
                 finished_at=datetime.now(timezone.utc).isoformat(),
                 message="Dashboard restarted before this job recorded completion.",
             )
             self._write_job(paths[0].parent, value)
+            lease.close()
         return value
 
     def _rotate_seeds(self, dids: list[str], count: int) -> list[str]:
@@ -633,6 +872,9 @@ def _run_command(
     cwd: Path,
     stdout_path: Path,
     stderr_path: Path,
+    *,
+    lease_fd: int | None = None,
+    timeout_seconds: float = 3600,
 ) -> int:
     with (
         stdout_path.open("w", encoding="utf-8") as stdout,
@@ -645,6 +887,9 @@ def _run_command(
             stdout=stdout,
             stderr=stderr,
             check=False,
+            # A child still finishing after dashboard termination retains the writer lease.
+            pass_fds=(lease_fd,) if lease_fd is not None else (),
+            timeout=timeout_seconds,
         )
     return int(completed.returncode)
 

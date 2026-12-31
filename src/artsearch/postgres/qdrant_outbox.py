@@ -406,6 +406,7 @@ def _eligible_statement() -> Any:
            AND a.processed_path IS NOT NULL
            AND a.duplicate_of IS NULL
            AND a.demo_eligible
+           AND NOT catalog.artwork_is_excluded(a)
            AND (NOT :require_sfw OR a.is_sfw)
            AND (
              NOT :require_bluesky_accept

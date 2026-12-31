@@ -19,7 +19,7 @@ from artsearch.ingest.config import AppConfig, ModelConfig
 from artsearch.ingest.db import init_db
 from artsearch.production.config import QdrantConfig
 from artsearch.retrieval.backend import SearchHit
-from artsearch.retrieval.corpus import eligible_embedding_rows
+from artsearch.retrieval.corpus import eligible_corpus_fingerprint, eligible_embedding_rows
 
 
 POINT_NAMESPACE = uuid.UUID("f5270c98-c2f8-4b38-b5a2-cef92754210f")
@@ -96,6 +96,9 @@ class QdrantAnnEvaluation:
     sampled_queries: int
     seed: int
     metrics: tuple[VectorAnnMetrics, ...]
+    model_bundle_version: str = ""
+    corpus_fingerprint: str = ""
+    evaluated_at: str = ""
 
     def to_dict(self) -> dict[str, object]:
         payload = asdict(self)
@@ -449,6 +452,13 @@ def evaluate_qdrant_ann(
         sampled_queries=len(selected),
         seed=seed,
         metrics=metrics,
+        model_bundle_version=model_bundle_version(app_config.models, config),
+        corpus_fingerprint=eligible_corpus_fingerprint(
+            connection, app_config.models, clip_dimension=config.clip_dimension,
+            csd_dimension=config.csd_dimension, require_sfw=config.require_sfw,
+            require_bluesky_accept=config.require_bluesky_accept, state_collection=config.collection_name,
+        ),
+        evaluated_at=datetime.now(timezone.utc).isoformat(),
     )
 
 

@@ -274,6 +274,7 @@ class InMemoryDiscoveryStore:
         lease_seconds: int,
         campaign_id: uuid.UUID | None = None,
         prefer_high_priority: bool = True,
+        expansion_seed_dids: set[str] | None = None,
     ) -> list[FrontierTask]:
         del lease_seconds
         eligible = [
@@ -281,6 +282,11 @@ class InMemoryDiscoveryStore:
             for task in self.tasks.values()
             if task.status in {FrontierStatus.PENDING, FrontierStatus.RETRY}
             and (campaign_id is None or task.campaign_id == campaign_id)
+            and (
+                expansion_seed_dids is None
+                or task.action == ExpansionAction.SAMPLE_CREATOR_MEDIA
+                or task.payload.get("did") in expansion_seed_dids
+            )
         ]
         direction = -1.0 if prefer_high_priority else 1.0
         eligible.sort(
@@ -306,6 +312,14 @@ class InMemoryDiscoveryStore:
         if self.leases.get(task_id) != worker_id:
             return False
         self.tasks[task_id] = replace(self.tasks[task_id], status=FrontierStatus.COMPLETED)
+        self.leases.pop(task_id, None)
+        return True
+
+    def release_task(self, task_id: uuid.UUID, worker_id: str) -> bool:
+        if self.leases.get(task_id) != worker_id:
+            return False
+        task = self.tasks[task_id]
+        self.tasks[task_id] = replace(task, status=FrontierStatus.PENDING, attempts=max(0, task.attempts - 1))
         self.leases.pop(task_id, None)
         return True
 

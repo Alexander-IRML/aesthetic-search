@@ -11,6 +11,7 @@ from artsearch.artwork_filter.enums import FilterDecision
 from artsearch.artwork_filter.schemas import FilterResult, ImageCandidate
 from artsearch.artwork_filter.service import ArtworkFilterService
 from artsearch.bluesky.io import JSONLCandidateStore
+from artsearch.progress import ProgressReporter, WorkPaused
 
 
 @dataclass
@@ -66,11 +67,15 @@ class BlueskyArtworkPipeline:
         corpus_store: ArtworkFilterCorpusStore,
         *,
         candidate_store: JSONLCandidateStore | None = None,
+        progress: ProgressReporter | None = None,
+        cooperative_pause: bool = False,
     ) -> None:
         self.service = service
         self.router = router
         self.corpus_store = corpus_store
         self.candidate_store = candidate_store
+        self.progress = progress or ProgressReporter()
+        self.cooperative_pause = cooperative_pause
 
     async def process_stream(
         self,
@@ -84,9 +89,12 @@ class BlueskyArtworkPipeline:
         batch: list[ImageCandidate] = []
         try:
             async for candidate in candidates:
+                if self.cooperative_pause:
+                    self.progress.checkpoint()
                 candidate_key = (candidate.candidate_id, candidate.post_cid)
                 if candidate_key in skip_keys:
                     summary.skipped += 1
+                    self.progress.emit("checking_posts", "Already processed this media version.", increments={"skipped": 1})
                     continue
                 skip_keys.add(candidate_key)
                 batch.append(candidate)
@@ -96,6 +104,10 @@ class BlueskyArtworkPipeline:
             if batch:
                 ready, batch = batch, []
                 await self.process_candidates(ready, summary=summary)
+        except WorkPaused:
+            if self.candidate_store is not None:
+                self.candidate_store.commit(allow_empty=True)
+            raise
         except Exception:
             if batch:
                 ready, batch = batch, []
@@ -153,10 +165,19 @@ class BlueskyArtworkPipeline:
         """Process one bounded batch and return its evidence to upstream coordinators."""
 
         summary = summary or PipelineSummary()
+        if self.cooperative_pause:
+            self.progress.checkpoint()
+        allowed = self.corpus_store.allowed_candidates(candidates)
+        summary.skipped += len(candidates) - len(allowed)
+        candidates = allowed
+        if not candidates:
+            return PipelineBatchOutcome(results=[], routed=[], stored={})
         if record_candidates and self.candidate_store is not None:
             self.candidate_store.append_many(candidates)
         results = await self.service.classify_many(candidates)
+        self.progress.emit("routing", "Downloading accepted artwork originals.", batch_size=len(candidates))
         routed = await self.router.route_many(candidates, results)
+        self.progress.emit("importing", "Committing artwork and decision evidence to the local corpus.")
         stored = self.corpus_store.persist_batch(candidates, results, routed)
 
         summary.candidates += len(candidates)
@@ -172,4 +193,12 @@ class BlueskyArtworkPipeline:
         summary.duplicates += stored["duplicates"]
         summary.review_stored += stored["review_stored"]
         summary.route_errors += stored["errors"]
+        self.progress.emit("batch_committed", "Batch committed to the local corpus.", increments={
+            "candidates": len(candidates), "imported": stored["imported"],
+            "accepted": sum(r.decision == FilterDecision.ACCEPT for r in results),
+            "review": sum(r.decision == FilterDecision.REVIEW for r in results),
+            "rejected": sum(r.decision == FilterDecision.REJECT for r in results),
+            "errors": stored["errors"] + sum(r.decision == FilterDecision.ERROR for r in results),
+            "duplicates": stored["duplicates"],
+        })
         return PipelineBatchOutcome(results=results, routed=routed, stored=stored)

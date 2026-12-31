@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+import hashlib
+import json
 
 from artsearch.ingest.config import ModelConfig
 
@@ -151,6 +153,26 @@ def eligible_embedding_count(
         ),
     ).fetchone()
     return int(row[0])
+
+
+def eligible_corpus_fingerprint(
+    connection: sqlite3.Connection, models: ModelConfig, *, clip_dimension: int,
+    csd_dimension: int, require_sfw: bool, require_bluesky_accept: bool,
+    state_collection: str | None = None,
+) -> str:
+    """Hash eligible IDs, source policy and embedding timestamps without reading vector blobs."""
+    parameters = _parameters(models, clip_dimension=clip_dimension, csd_dimension=csd_dimension,
+        require_sfw=require_sfw, require_bluesky_accept=require_bluesky_accept,
+        state_collection=state_collection)
+    rows = connection.execute(
+        f"SELECT artwork_id, artist_id, source_id, filter_decision, date_computed "
+        f"FROM ({ELIGIBLE_EMBEDDING_QUERY}) ORDER BY artwork_id", parameters,
+    )
+    digest = hashlib.sha256()
+    for row in rows:
+        digest.update(json.dumps(tuple(row), separators=(",", ":")).encode())
+        digest.update(b"\n")
+    return digest.hexdigest()
 
 
 def _parameters(

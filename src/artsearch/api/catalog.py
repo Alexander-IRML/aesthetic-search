@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Protocol, Sequence
 from urllib.parse import quote, urlsplit
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, select, text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from artsearch.api.config import SearchApiConfig
@@ -73,6 +73,8 @@ class SQLiteArtworkCatalog:
                   LEFT JOIN artwork_objects AS t
                     ON t.artwork_id = a.artwork_id AND t.role = 'thumbnail'
                  WHERE a.artwork_id IN ({placeholders})
+                   AND a.validated = 1 AND a.demo_eligible = 1 AND a.is_sfw = 1
+                   AND a.duplicate_of IS NULL
                 """,
                 unique_ids,
             ).fetchall()
@@ -181,6 +183,7 @@ class PostgresArtworkCatalog:
                 ),
             )
             .where(artworks.c.artwork_id.in_(unique_ids))
+            .where(text("catalog.artworks.artwork_id IN (SELECT artwork_id FROM catalog.serving_artworks)"))
         )
         async with self.engine.connect() as connection:
             rows = (await connection.execute(statement)).mappings().all()

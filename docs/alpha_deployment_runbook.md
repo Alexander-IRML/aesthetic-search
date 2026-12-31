@@ -17,7 +17,7 @@ authentication before creating resources.
 | --- | --- |
 | Yes | Cloudflare Workers Paid account and one private R2 bucket |
 | Yes | Qdrant Cloud account and one free cluster |
-| Yes | Neon account and one PostgreSQL 17 project |
+| Yes | Neon account and one PostgreSQL project (live alpha: 18.6) |
 | Optional | Hetzner or another VM for unattended scheduled intake |
 | Optional | Modal or another GPU service after CPU latency warrants it |
 | Recommended | Error/uptime service for edge health and alert routing |
@@ -80,7 +80,7 @@ and direct URLs. Modal variables remain reserved for the inference deployment.
 5. Export credentials in the shell and run `artsearch-deploy preflight`.
 6. Publish a tiny accepted-object canary, initialize Qdrant, sync a small corpus,
    and run ANN evaluation before provisioning the VM.
-7. Create the Neon PostgreSQL 17 project and record both connection strings in
+7. Create the Neon PostgreSQL project and record both connection strings in
    `deploy/alpha/.env`. Run Alembic and the verified cutover on a disposable
    branch before repeating them on the production branch.
 8. Publish the approved PostgreSQL corpus to Qdrant, verify count parity and ANN
@@ -139,16 +139,135 @@ cloud test at the entire local store.
 The PostgreSQL procedure, refusal guards, RLS model, and retention behavior are
 documented in [postgresql_control_plane.md](postgresql_control_plane.md).
 
-## Launch Gates
+## Alpha Hardening Operations
 
-- The VM can be rebooted and reconstruct all services from checked-in images and
-  ignored/provider-managed secrets.
+The public application is at
+`https://artsearch-alpha-search.aesthetic-search-alpha.workers.dev/search`.
+There is no access-code requirement. These controls do not make a public URL private.
+
+Apply migration `20261003_0005` before deploying the hardened query image and
+Worker. It adds the serving exclusion view and changes telemetry retention to
+30 days. Take a private database backup and verify restoration to a disposable
+database before a production migration. Never restore over production to test it.
+The live Neon server was verified as PostgreSQL 18.6 on 2026-10-03; the local
+Compose baseline remains PostgreSQL 17. Use PostgreSQL 18 `pg_dump` for the live
+database. Both a clean PostgreSQL 17 migration and a PostgreSQL 18 restore/migration
+rehearsal were tested. Do not change a local PostgreSQL major version by simply
+reusing its existing data volume with a newer image.
+
+The release workflow now runs `scripts/smoke_alpha.py --search` after deployment:
+it uploads one synthetic image, validates the active index, and fetches a returned
+image. This deliberately wakes one encoder. Routine uptime checks use only
+`/health/edge`; `.github/workflows/alpha-health.yml` checks twice per hour once
+merged to the default branch. Enable GitHub Actions failure notifications. A
+workflow in a local working tree is not an active monitor.
+
+### Removal Requests
+
+Public reports enter `discovery.removal_requests`. Review identity/source evidence
+before approving an opt-out. A public artist-opt-out report initially identifies
+the reported image; for an artist-wide opt-out, create a creator-scoped request
+using the verified DID. Public text never directly issues deletion commands.
+
+With the existing private environment loaded:
+
+```bash
+artsearch-postgres --config configs/production.cloudflare.toml removals
+artsearch-discovery approve-removal --help
+artsearch-postgres --config configs/production.cloudflare.toml drain-removals
+```
+
+`drain-removals` is read-only unless `--apply` is explicitly supplied. Supply the
+actual R2 publisher configuration with `--object-config`; the cloud query config
+deliberately has no R2 write credentials. Approval immediately blocks canonical
+search results and media URLs. Cleanup then removes matching ArtSearch Qdrant
+points, owned R2 objects, local raw/processed files and embeddings; failures retain
+the outbox event for retry. Audit metadata and exclusion keys remain. Run cleanup
+on the corpus-owning laptop, not the read-only query container. Old offline exports,
+backups, review-only assets and alternate index snapshots require separate operator
+cleanup; a cleanup event is not proof that every historical copy has disappeared.
+Source deletions can be reported through this workflow; continuous upstream
+deletion detection is not implemented.
+
+### Inventory and Evidence
+
+`artsearch-postgres --config configs/production.cloudflare.toml reconcile-corpus`
+compares canonical eligibility, Qdrant IDs/model versions, index ledger and local
+embedding coverage without changing them. Only explicitly listed
+`--repair-artwork-id` values enqueue repair work. Compact PostgreSQL deployments
+without vectors cannot enqueue vector upserts; use the corpus-owning publisher.
+Never delete a collection just to fix a count mismatch.
+
+ANN reports now carry collection, model-bundle, corpus fingerprint and timestamp.
+The dashboard marks unmatched or more-than-30-day-old reports stale rather than
+presenting them as current recall evidence. ANN neighbor recall is not the same
+as human relevance recall; top-ten feedback alone cannot measure corpus-wide recall.
+
+### Budget and Availability
+
+No provider plan or instance count is increased by these changes. Set
+`ARTSEARCH_SEARCH_ENABLED=false` and deploy to stop encoder/assistant starts while
+keeping reporting and browsing available. Existing rate limits, sleeping containers
+and bounded upload admission remain in effect; they are not a guaranteed dollar cap.
+
+Provider spend alerts still require verification in the owner's Cloudflare/R2,
+Neon and Qdrant billing dashboards. Configure notifications before widening access,
+retain current free-tier restrictions, and do not enable automatic paid upgrades.
+GitHub workflow notifications are the no-additional-service uptime option, not a
+strict availability SLA. Release deployment also requires the protected `alpha`
+secrets `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN`, and `DATABASE_DIRECT_URL`.
+
+### Verified Hardening Rollout
+
+Verified on 2026-10-04 UTC (2026-10-03 in the operator's local timezone):
+
+- Worker version: `109d2248-f739-4c0e-8ea0-83e9e44ae8e5`.
+- Container image digest:
+  `sha256:e12fe58e07b2ed55583c2dc87a2c4314cffb350e8127d0f97e78b18f456c54be`.
+  Cloudflare confirmed rollout completion to application version 6. Instance
+  limits, CPU, memory and sleep policy were not increased.
+- Neon revision `20261003_0005` is applied. A private pre-migration backup was
+  restored successfully into an isolated PostgreSQL 18 database before migration.
+- Read-only inventory reconciliation found 8,279 eligible canonical artworks and
+  8,279 remote points, with no reported inventory differences.
+- The post-rollout synthetic-image canary returned ten results from
+  `artworks_clip3_csd1_v2` and fetched returned media successfully. One cold run
+  took 30.4 seconds end to end, including media verification; API search work was
+  5.7 seconds. This is not a load test or a p95 estimate.
+- Validation: 361 Python tests passed, two optional tests skipped, eight Worker
+  behavior tests passed, TypeScript and Ruff passed, and the report dialog was
+  checked at desktop and mobile widths.
+- The daily 30-day telemetry cleanup trigger is deployed. GitHub edge monitoring
+  remains inactive until the workflow is pushed/enabled; provider spend alerts
+  and protected release secrets still require account-side verification.
+
+The local Compose dashboard was not rebuilt during this public rollout. Its
+installed image can lag the working tree. The optional local API also currently
+points at a local Qdrant without the required collection; that is separate from
+the verified cloud query plane. Do not overwrite the local corpus to repair it.
+The Worker runtime dependency audit is clean, but four high-severity development
+tooling advisories remain in the existing Wrangler dependency tree; update and
+retest that toolchain separately before treating the entire dependency audit as clean.
+
+Docker Desktop and native monolithic pushes failed on the large model layer in
+this session. A temporary `regctl` uploader using 8 MiB chunks over HTTP/1.1
+completed the same image without rebuilding the corpus or changing provider
+plans. The remote digest was checked before deployment. See the official
+[registry chunk settings](https://regclient.org/cli/regctl/registry/set/) when
+repeating this workaround; keep registry credentials out of shell arguments and
+source control, and remove temporary credential files after use.
+
+## Remaining Launch Gates
+
+- The deployed services can be reconstructed from checked-in images and
+  ignored/provider-managed secrets; repeat this check if an intake VM is added.
 - No public port exposes Airflow, the review dashboard, PostgreSQL, or Qdrant.
-- R2 rejects anonymous reads from private buckets and automatically expires
-  temporary queries.
+- R2 rejects anonymous reads from private buckets. Query images remain transient
+  request data and are not stored in the corpus or R2.
 - PostgreSQL restore and Qdrant rebuild/alias rollback have been exercised.
-- Five-QPS burst tests report p50/p95/p99 latency and zero silent ranking-recipe
-  fallbacks.
+- A burst test at the intended alpha concurrency reports p50/p95/p99 latency,
+  bounded overload responses and zero silent ranking-recipe fallbacks. Current
+  admission limits are not evidence of five-QPS capacity.
 - Every result has attribution/source links and every eligible artwork can be
   removed across metadata, vectors, and derivatives.
 - Public access, request/upload limits, consent, telemetry retention, and abuse

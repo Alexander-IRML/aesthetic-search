@@ -1,0 +1,25 @@
+name: Alpha edge health
+
+"on":
+  schedule:
+    - cron: "11,41 * * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: alpha-edge-health
+  cancel-in-progress: true
+
+jobs:
+  edge:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check edge without waking the encoders
+        env:
+          BASE_URL: ${{ vars.ARTSEARCH_ALPHA_BASE_URL || 'https://artsearch-alpha-search.aesthetic-search-alpha.workers.dev' }}
+        run: |
+          curl --fail --show-error --silent --max-time 20 --retry 2 \
+            "${BASE_URL%/}/health/edge" | python -c 'import json,sys; assert json.load(sys.stdin)["status"] == "ok"'

@@ -86,8 +86,10 @@
     }
   ],
   "vars": {
-    "ARTSEARCH_MEDIA_PREFIX": "artsearch/corpus/"
+    "ARTSEARCH_MEDIA_PREFIX": "artsearch/corpus/",
+    "ARTSEARCH_SEARCH_ENABLED": "true"
   },
+  "triggers": { "crons": ["17 9 * * *"] },
   "r2_buckets": [
     {
       "binding": "ARTSEARCH_MEDIA",

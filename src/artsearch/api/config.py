@@ -24,6 +24,9 @@ class SearchApiConfig(BaseModel):
     result_limit: int = 10
     candidate_telemetry_limit: int = 100
     max_upload_bytes: int = 10_000_000
+    multipart_overhead_bytes: int = 16_384
+    max_concurrent_uploads: int = 4
+    upload_timeout_seconds: float = 30.0
     max_image_pixels: int = 40_000_000
     allowed_mime_types: tuple[str, ...] = (
         "image/jpeg",
@@ -81,6 +84,9 @@ class SearchApiConfig(BaseModel):
             "result_limit": self.result_limit,
             "candidate_telemetry_limit": self.candidate_telemetry_limit,
             "max_upload_bytes": self.max_upload_bytes,
+            "multipart_overhead_bytes": self.multipart_overhead_bytes,
+            "max_concurrent_uploads": self.max_concurrent_uploads,
+            "upload_timeout_seconds": self.upload_timeout_seconds,
             "max_image_pixels": self.max_image_pixels,
             "max_concurrent_inferences": self.max_concurrent_inferences,
             "max_pending_inferences": self.max_pending_inferences,

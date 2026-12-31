@@ -1,5 +1,9 @@
 import { Container, getContainer } from "@cloudflare/containers";
 import { handleRetrievalAssistant } from "./assistant";
+import {
+  boundedBody, mediaAllowed, pruneTelemetry, recordFeedback, recordVisit, reportImage,
+  RequestBoundaryError,
+} from "./public-data";
 
 const API_PORT = 8000;
 const CONTAINER_SHARD_COUNT = 3;
@@ -9,22 +13,18 @@ const MEDIA_ROUTE = "/media/";
 const ASSISTANT_ROUTE = "/api/retrieval-assistant";
 const RUNTIME_STATUS_ROUTE = "/api/runtime-status";
 const SITE_VISIT_ROUTE = "/api/site-visit";
+const REPORT_ROUTE = "/api/report-image";
 const FRONTEND_ASSETS = new Map<string, string>([
   ["/search", "/index.html"],
   ["/assets/app.css", "/app.css"],
   ["/assets/app.js", "/app.js"],
 ]);
 const CONTAINER_ROUTES = new Set([
-  "/api/docs",
-  "/api/openapi.json",
-  "/api/result-feedback",
   "/api/search-by-image",
-  SITE_VISIT_ROUTE,
-  "/health/live",
-  "/health/ready",
 ]);
 
-type RuntimeEnv = Env & {
+type RuntimeEnv = Omit<Env, "ARTSEARCH_SEARCH_ENABLED"> & {
+  ARTSEARCH_SEARCH_ENABLED?: string;
   AI: Ai;
   ASSETS: Fetcher;
   ASSISTANT_LOCATION_RATE_LIMITER: RateLimit;
@@ -64,7 +64,34 @@ export class ArtSearchApiContainer extends Container {
 
 export default {
   async fetch(request: Request, env: RuntimeEnv): Promise<Response> {
+    try {
+      return await handleRequest(request, env);
+    } catch (error: unknown) {
+      if (error instanceof RequestBoundaryError) {
+        return Response.json({ error: { code: error.code, message: error.message } }, {
+          status: error.status, headers: { "Cache-Control": "no-store" },
+        });
+      }
+      console.error("artsearch edge request failed", error instanceof Error ? error.name : "UnknownError");
+      return unavailable("This service is temporarily unavailable. Please try again shortly.");
+    }
+  },
+  async scheduled(_event: ScheduledController, env: RuntimeEnv): Promise<void> {
+    await pruneTelemetry(env);
+    console.log(JSON.stringify({ event: "artsearch.telemetry_pruned", retention_days: 30 }));
+  },
+} satisfies ExportedHandler<RuntimeEnv>;
+
+async function handleRequest(request: Request, env: RuntimeEnv): Promise<Response> {
     const url = new URL(request.url);
+    const postRoute = ["/api/search-by-image", "/api/result-feedback", SITE_VISIT_ROUTE,
+      REPORT_ROUTE, ASSISTANT_ROUTE].includes(url.pathname);
+    const allowedMethods = postRoute ? ["POST"] : ["GET", "HEAD"];
+    if (!allowedMethods.includes(request.method)) {
+      return new Response("Method not allowed", {
+        status: 405, headers: { Allow: allowedMethods.join(", "), "Cache-Control": "no-store" },
+      });
+    }
 
     if (url.pathname === "/health/edge") {
       return Response.json(
@@ -74,6 +101,15 @@ export default {
     }
     if (url.pathname === RUNTIME_STATUS_ROUTE) {
       return serveRuntimeStatus(request, env);
+    }
+    if (url.pathname === "/health/live") {
+      return Response.json({ status: "ok", layer: "cloudflare-worker" });
+    }
+    if (url.pathname === "/health/ready") {
+      const response = await serveRuntimeStatus(new Request(request, { method: "GET" }), env);
+      const state = await response.json() as { warm: boolean };
+      return Response.json(state, { status: state.warm ? 200 : 503,
+        headers: { "Cache-Control": "no-store" } });
     }
     if (url.pathname === "/" || url.pathname.startsWith("/alpha/")) {
       return Response.redirect(new URL("/search", url.origin).toString(), 302);
@@ -85,6 +121,20 @@ export default {
     }
     if (url.pathname.startsWith(MEDIA_ROUTE)) {
       return serveMedia(request, url, env);
+    }
+    if (url.pathname === SITE_VISIT_ROUTE) {
+      if (!await allowVisit(request, env)) return rateLimited("Too many visit events.");
+      const invalid = validateSiteVisitRequest(request);
+      if (invalid) return invalid;
+      return recordVisit(request, env);
+    }
+    if (url.pathname === REPORT_ROUTE || url.pathname === "/api/result-feedback") {
+      if (!await allowFeedback(request, env)) return rateLimited("Too many feedback events.");
+      return url.pathname === REPORT_ROUTE ? reportImage(request, env) : recordFeedback(request, env);
+    }
+    if (env.ARTSEARCH_SEARCH_ENABLED === "false" &&
+      [ASSISTANT_ROUTE, "/api/search-by-image"].includes(url.pathname)) {
+      return unavailable("Search is temporarily paused by the operator.");
     }
     if (url.pathname === ASSISTANT_ROUTE) {
       return handleRetrievalAssistant(request, env);
@@ -110,22 +160,10 @@ export default {
       if (invalidRequest !== null) {
         return invalidRequest;
       }
-    }
-    if (request.method === "POST" && url.pathname === "/api/result-feedback") {
-      const allowed = await allowFeedback(request, env);
-      if (!allowed) {
-        return rateLimited("Too many feedback events. Try again in a minute.");
-      }
-    }
-    if (request.method === "POST" && url.pathname === SITE_VISIT_ROUTE) {
-      const allowed = await allowVisit(request, env);
-      if (!allowed) {
-        return rateLimited("Too many visit events. Try again in a minute.");
-      }
-      const invalidRequest = validateSiteVisitRequest(request);
-      if (invalidRequest !== null) {
-        return invalidRequest;
-      }
+      const body = await boundedBody(request, MAX_EDGE_UPLOAD_BYTES);
+      const headers = new Headers(request.headers);
+      headers.delete("Content-Length");
+      request = new Request(request, { body, headers });
     }
 
     const edgeStarted = performance.now();
@@ -198,8 +236,7 @@ export default {
         ),
       );
     }
-  },
-} satisfies ExportedHandler<RuntimeEnv>;
+}
 
 async function serveRuntimeStatus(request: Request, env: RuntimeEnv): Promise<Response> {
   if (request.method !== "GET" && request.method !== "HEAD") {
@@ -442,6 +479,9 @@ async function serveMedia(request: Request, url: URL, env: RuntimeEnv): Promise<
   if (key === null) {
     return new Response("Not found", { status: 404 });
   }
+  if (!await mediaAllowed(key, env)) {
+    return new Response("Not found", { status: 404, headers: { "Cache-Control": "no-store" } });
+  }
   const object = await env.ARTSEARCH_MEDIA.get(key);
   if (object === null) {
     return new Response("Not found", { status: 404 });
@@ -449,7 +489,7 @@ async function serveMedia(request: Request, url: URL, env: RuntimeEnv): Promise<
 
   const headers = new Headers();
   object.writeHttpMetadata(headers);
-  headers.set("Cache-Control", "public, max-age=86400, immutable");
+  headers.set("Cache-Control", "private, no-store");
   headers.set("Cross-Origin-Resource-Policy", "same-origin");
   headers.set("ETag", object.httpEtag);
   headers.set("X-Content-Type-Options", "nosniff");

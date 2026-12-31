@@ -10,6 +10,7 @@ import asyncio
 import httpx
 
 from artsearch.bluesky.config import BlueskyConfig
+from artsearch.progress import ProgressReporter
 
 
 class BlueskyAPIError(RuntimeError):
@@ -80,11 +81,13 @@ class BlueskyClient:
         http_client: httpx.AsyncClient | None = None,
         transport: httpx.AsyncBaseTransport | None = None,
         request_budget: BlueskyRequestBudget | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         if http_client is not None and transport is not None:
             raise ValueError("provide either http_client or transport, not both")
         self.config = config
         self.request_budget = request_budget
+        self.progress = progress or ProgressReporter()
         self._owns_client = http_client is None
         self._client = http_client or httpx.AsyncClient(
             base_url=config.api.base_url,
@@ -313,10 +316,14 @@ class BlueskyClient:
             try:
                 if self.request_budget is not None:
                     await self.request_budget.consume()
+                self.progress.emit("fetching_source", "Requesting Bluesky source metadata.",
+                                   increments={"api_requests": 1}, endpoint=endpoint, attempt=attempt + 1)
                 response = await self._client.get(endpoint, params=params)
             except httpx.HTTPError as exc:
                 if attempt < self.config.api.max_retries:
-                    await asyncio.sleep(_retry_delay(self.config, attempt))
+                    delay = _retry_delay(self.config, attempt)
+                    self.progress.emit("retry_wait", "Temporary network failure; retry scheduled.", retry_in_seconds=delay)
+                    await asyncio.sleep(delay)
                     continue
                 raise BlueskyAPIError(
                     f"Bluesky request failed for {context}: {exc}",
@@ -325,7 +332,10 @@ class BlueskyClient:
 
             retryable = _retryable_status(response.status_code)
             if retryable and attempt < self.config.api.max_retries:
-                await asyncio.sleep(_retry_delay(self.config, attempt, response=response))
+                delay = _retry_delay(self.config, attempt, response=response)
+                self.progress.emit("retry_wait", "Bluesky asked us to wait; retry scheduled.",
+                                   retry_in_seconds=delay, status_code=response.status_code)
+                await asyncio.sleep(delay)
                 continue
             if response.status_code >= 400:
                 raise BlueskyAPIError(

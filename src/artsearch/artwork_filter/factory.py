@@ -12,6 +12,7 @@ from artsearch.artwork_filter.prompt_bank import load_prompt_bank
 from artsearch.artwork_filter.service import ArtworkFilterService
 from artsearch.artwork_filter.siglip_backend import Siglip2Backend
 from artsearch.artwork_filter.zero_shot import ZeroShotArtworkClassifier
+from artsearch.progress import ProgressReporter
 
 
 def build_artwork_filter_service(
@@ -21,6 +22,7 @@ def build_artwork_filter_service(
     decision_store: DecisionStore | None = None,
     image_loader: ImageLoader | None = None,
     deterministic_only: bool = False,
+    progress: ProgressReporter | None = None,
 ) -> ArtworkFilterService:
     feature_store = LocalNumpyFeatureStore(config.storage.cache_dir / "features")
     visual_classifier = None
@@ -29,7 +31,7 @@ def build_artwork_filter_service(
             raise ModelArtifactError(
                 f"model mode {config.mode.value!r} requires a configured classifier artifact"
             )
-        backend = Siglip2Backend(config.model)
+        backend = Siglip2Backend(config.model, progress=progress)
         visual_classifier = ZeroShotArtworkClassifier(
             backend,
             load_prompt_bank(prompt_config),
@@ -42,4 +44,5 @@ def build_artwork_filter_service(
         visual_classifier=visual_classifier,
         feature_store=feature_store,
         decision_store=decision_store,
+        progress=progress,
     )

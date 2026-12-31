@@ -3,7 +3,7 @@ from __future__ import annotations
 import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from concurrent.futures import Future, ThreadPoolExecutor
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import partial
 import inspect
 import logging
@@ -175,9 +175,14 @@ class ImageSearchService:
             )
             timings["vector_search_ms"] = _elapsed_ms(search_started)
 
-            displayed_hits = hits[: self.api_config.result_limit]
             catalog_started = time.perf_counter()
-            records = await self.catalog.get_many([hit.artwork_id for hit in displayed_hits])
+            records = await self.catalog.get_many([hit.artwork_id for hit in hits])
+            # An index may lag a takedown. Canonical eligibility wins, and the
+            # next eligible candidates fill the displayed result slots.
+            hits = [replace(hit, rank=index + 1) for index, hit in enumerate(
+                hit for hit in hits if hit.artwork_id in records
+            )]
+            displayed_hits = hits[: self.api_config.result_limit]
             timings["catalog_ms"] = _elapsed_ms(catalog_started)
             _validate_catalog(displayed_hits, records)
 

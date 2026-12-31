@@ -128,6 +128,29 @@ def main(argv: Sequence[str] | None = None) -> int:
                 engine.dispose()
             _print({"retention_days": days, "sessions_deleted": int(deleted)})
             return 0
+        if args.command in {"removals", "drain-removals"}:
+            from artsearch.ingest.config import load_config
+            from artsearch.postgres.removals import drain_removals, removal_requests
+            from artsearch.production.object_store import build_object_store
+            from artsearch.retrieval.qdrant import build_qdrant_client
+
+            engine = build_engine(config.postgres)
+            client = None
+            try:
+                if args.command == "removals" or not args.apply:
+                    _print({"requests": removal_requests(engine), "read_only": True})
+                else:
+                    objects = load_production_config(args.object_config).object_store
+                    client = build_qdrant_client(config.qdrant)
+                    result = drain_removals(engine, client, build_object_store(objects), objects,
+                        load_config(args.app_config), worker_id=args.worker_id, max_events=args.max_events)
+                    _print(result)
+                    return 2 if result["failed"] else 0
+            finally:
+                if client is not None:
+                    client.close()
+                engine.dispose()
+            return 0
         if args.command == "drain-qdrant":
             from artsearch.ingest.config import load_config
             from artsearch.postgres.qdrant_outbox import drain_qdrant_outbox
@@ -150,6 +173,23 @@ def main(argv: Sequence[str] | None = None) -> int:
                 client.close()
                 engine.dispose()
             _print(result.to_dict())
+            return 0
+        if args.command == "reconcile-corpus":
+            from artsearch.ingest.config import load_config
+            from artsearch.postgres.reconciliation import reconcile_corpus, queue_repairs
+            from artsearch.retrieval.qdrant import build_qdrant_client
+
+            engine = build_engine(config.postgres)
+            client = build_qdrant_client(config.qdrant)
+            try:
+                report = reconcile_corpus(engine, client, load_config(args.app_config), config.qdrant)
+                if args.repair_artwork_id:
+                    report["repairs_queued"] = queue_repairs(engine, report, args.repair_artwork_id)
+                    report["read_only"] = False
+                _print(report)
+            finally:
+                client.close()
+                engine.dispose()
             return 0
     except (
         PostgresConfigurationError,
@@ -206,6 +246,16 @@ def _build_parser() -> argparse.ArgumentParser:
     drain.add_argument("--app-config", default="config/config.yaml")
     drain.add_argument("--worker-id", default="artsearch-postgres-cli")
     drain.add_argument("--max-events", type=int)
+    subparsers.add_parser("removals", help="List report, suppression and cleanup status.")
+    removals = subparsers.add_parser("drain-removals", help="Preview or execute approved removals.")
+    removals.add_argument("--apply", action="store_true")
+    removals.add_argument("--object-config", default=DEFAULT_CONFIG)
+    removals.add_argument("--app-config", default="config/config.yaml")
+    removals.add_argument("--worker-id", default="artsearch-removals")
+    removals.add_argument("--max-events", type=int, default=10)
+    reconcile = subparsers.add_parser("reconcile-corpus", help="Compare canonical, local, ledger and remote inventory.")
+    reconcile.add_argument("--app-config", default="config/config.yaml")
+    reconcile.add_argument("--repair-artwork-id", action="append", default=[])
     return parser
 
 

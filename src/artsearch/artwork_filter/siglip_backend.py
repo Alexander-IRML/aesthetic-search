@@ -9,6 +9,7 @@ from PIL import Image
 
 from artsearch.artwork_filter.config import ModelConfig
 from artsearch.artwork_filter.errors import ModelArtifactError, ModelInferenceError
+from artsearch.progress import ProgressReporter
 
 
 LOGGER = logging.getLogger(__name__)
@@ -38,8 +39,9 @@ class VisionLanguageBackend(Protocol):
 class Siglip2Backend:
     """Lazy, single-owner SigLIP 2 backend returning normalized CPU arrays."""
 
-    def __init__(self, config: ModelConfig) -> None:
+    def __init__(self, config: ModelConfig, *, progress: ProgressReporter | None = None) -> None:
         self.config = config
+        self.progress = progress or ProgressReporter()
         self._processor: Any | None = None
         self._model: Any | None = None
         self._torch: Any | None = None
@@ -123,6 +125,7 @@ class Siglip2Backend:
     def _ensure_loaded(self) -> None:
         if self._model is not None:
             return
+        self.progress.emit("loading_model", "Loading SigLIP model and processor; first load can take longer.")
         try:
             import torch
             from transformers import AutoModel, AutoProcessor
@@ -162,6 +165,7 @@ class Siglip2Backend:
         self._embedding_dimension = _projection_dimension(model_config)
         self._logit_scale = _scalar_parameter(model, "logit_scale", exponentiate=True)
         self._logit_bias = _scalar_parameter(model, "logit_bias", exponentiate=False)
+        self.progress.emit("classifying", "SigLIP is ready; computing artwork features.", device=device)
         LOGGER.info(
             "artwork_filter.started model_id=%s model_revision=%s device=%s dtype=%s "
             "embedding_dimension=%s",

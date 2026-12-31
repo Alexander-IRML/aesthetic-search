@@ -27,6 +27,8 @@ from artsearch.postgres.database import PostgresConfigurationError, build_engine
 from artsearch.postgres.metrics import ProductMetricsRepository, empty_product_metrics
 from artsearch.production.config import ProductionConfig, load_production_config
 from artsearch.production.scheduler import load_scheduler_config
+from artsearch.retrieval.corpus import eligible_corpus_fingerprint
+from artsearch.retrieval.qdrant import model_bundle_version
 from artsearch.retrieval.evaluation import (
     evaluate_retrieval_judgments,
     load_retrieval_judgments,
@@ -89,6 +91,7 @@ def build_monitoring_snapshot(inputs: MonitoringInputs | None = None) -> dict[st
         "ann_evaluation",
         errors,
     )
+    ann_evaluation = validate_ann_evidence(ann_evaluation, app, production, database)
     product = _product_metrics_snapshot(
         production,
         monitoring,
@@ -350,6 +353,13 @@ def _database_snapshot(
                 connection,
                 app,
                 production,
+            )
+            qdrant = production.qdrant
+            corpus["fingerprint"] = eligible_corpus_fingerprint(
+                connection, app.models, clip_dimension=qdrant.clip_dimension,
+                csd_dimension=qdrant.csd_dimension, require_sfw=qdrant.require_sfw,
+                require_bluesky_accept=qdrant.require_bluesky_accept,
+                state_collection=qdrant.collection_name,
             )
         connection.close()
     except sqlite3.Error as exc:
@@ -861,6 +871,37 @@ def _ann_recall_at_100(report: dict[str, Any] | None) -> dict[str, Any]:
             }
             for item in matching
         ],
+    }
+
+
+def validate_ann_evidence(
+    report: dict[str, Any] | None, app: AppConfig, production: ProductionConfig,
+    database: dict[str, Any],
+) -> dict[str, Any] | None:
+    if report is None:
+        return None
+    reasons = []
+    expected = {
+        "collection_name": production.qdrant.collection_name,
+        "model_bundle_version": model_bundle_version(app.models, production.qdrant),
+        "corpus_fingerprint": database["corpus"].get("fingerprint"),
+    }
+    for key, value in expected.items():
+        if not value or report.get(key) != value:
+            reasons.append(f"{key} missing or mismatched")
+    try:
+        evaluated = datetime.fromisoformat(str(report.get("evaluated_at", "")).replace("Z", "+00:00"))
+        age = datetime.now(timezone.utc) - evaluated
+        if age < timedelta(minutes=-5) or age > timedelta(days=30):
+            reasons.append("evaluation timestamp is stale or in the future")
+    except (ValueError, TypeError):
+        reasons.append("evaluation timestamp missing or invalid")
+    return {
+        **report,
+        "evidence_status": "stale" if reasons else "current",
+        "stale_reasons": reasons,
+        "historical_metrics": report.get("metrics", []) if reasons else [],
+        "metrics": [] if reasons else report.get("metrics", []),
     }
 
 
@@ -1396,6 +1437,13 @@ def _ann_alerts(
     qdrant: dict[str, Any],
     targets: Any,
 ) -> None:
+    if report and report.get("evidence_status") == "stale":
+        alerts.append(_alert(
+            "ann.evaluation.stale", "warning", "evaluation", "ANN evaluation is stale",
+            "; ".join(report["stale_reasons"]),
+            "Run evaluate-ann for the current model, collection and corpus.",
+        ))
+        return
     if report is None:
         severity = "warning" if qdrant["serving_eligible"] else "info"
         alerts.append(
@@ -1988,7 +2036,7 @@ def _evidence_coverage(
     return {
         "filter_quality": filter_evaluation is not None,
         "retrieval_quality": bool(retrieval.get("measured")),
-        "ann_quality": ann_evaluation is not None,
+        "ann_quality": ann_evaluation is not None and ann_evaluation.get("evidence_status") == "current",
     }
 
 

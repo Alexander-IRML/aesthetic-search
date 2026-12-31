@@ -1,5 +1,31 @@
 version = "1.0.0"
 
+[learning]
+mode = "shadow"
+version = "acquisition-v1"
+epsilon = 0.15
+max_choices = 64
+max_canary_decisions = 20
+minimum_labels = 30
+minimum_artists = 10
+max_training_labels = 5000
+ridge_penalty = 2.0
+coverage_weight = 0.15
+
+[curation]
+refresh_every_discoveries = 100
+latest_posts_per_artist = 5
+revisit_artists = 20
+request_budget_per_artist = 200
+media_budget_per_artist = 500
+tasks_per_artist = 100
+refresh_max_pages = 3
+cycle_delay_seconds = 60
+idle_delay_seconds = 300
+max_job_seconds = 3600
+max_session_seconds = 21600
+minimum_free_disk_bytes = 2000000000
+
 [sources]
 manual_seeds = true
 actor_search = true

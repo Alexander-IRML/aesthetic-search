@@ -336,10 +336,23 @@ uses the same flow when `discovery_enabled=true`; accepted work continues throug
 the existing CLIP/CSD, object-store, PostgreSQL, and Qdrant stages. The model
 operations dashboard exposes discovery health plus an approve/defer/reject/block
 creator-review workspace. Its **Discovery** tab also renders the current artist and
-compact pulled-post graph, starts an incremental pull for existing artists, and
-grows outbound/suggested-account neighborhoods with explicit depth and AppView
-request limits. Dashboard jobs run one at a time and persist progress under the
-ignored `data/control/` boundary.
+compact pulled-post graph and offers **Resume / Pause** for continuous curation.
+Controls acknowledge immediately and report live stages, counters, worker health,
+and failures. The local worker survives dashboard restarts; use Pause to stop intake.
+Its command/status store is local SQLite, with no additional paid service.
+Each round expands the deepest eligible frontier plus 20 previously expanded
+artists. Every 100 new DIDs triggers a latest-five-post check across current artists.
+Requests, qualification, and the 25-child fan-out remain bounded. Progress survives
+restart under ignored `data/control/`; see the
+[curation loop guide](docs/corpus_discovery.md#continuous-curation).
+
+**Review & feedback > Corpus learning** now records batch-usefulness judgments and
+pair comparisons, trains a small local acquisition model, and reports artist/time
+held-out validation. Collection stays deterministic in default shadow mode;
+experimental ordering requires an explicitly promoted model and bounded canary mode.
+Personal taste and search relevance stay separate. No new paid service is needed.
+See [human-guided acquisition](docs/corpus_acquisition_learning.md) for controls,
+evaluation limits, and why SAC remains deferred.
 
 Public image search persists rolling p50/p95 latency, top-100 ranked candidate
 evidence, top-10 impressions, and Great/Good/Bad relevance feedback. The model

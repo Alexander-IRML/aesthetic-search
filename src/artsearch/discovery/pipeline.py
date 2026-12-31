@@ -36,6 +36,7 @@ from artsearch.discovery.models import (
 from artsearch.discovery.protocols import DiscoveryOracle, DiscoveryStore, Hydrator, MediaProcessor
 from artsearch.discovery.repository import graph_entity_id
 from artsearch.discovery.scoring import profile_safety_state, score_creator
+from artsearch.progress import ProgressReporter, WorkPaused
 
 
 LOGGER = logging.getLogger(__name__)
@@ -75,10 +76,14 @@ class ArtworkPipelineMediaProcessor:
         summary = PipelineSummary()
         # The model and local SQLite corpus store have one owner per process.
         async with self._model_lock:
-            outcome = await self.pipeline.process_candidates(list(candidates), summary=summary)
+            results = []
+            size = self.pipeline.service.config.model.batch_size
+            for start in range(0, len(candidates), size):
+                outcome = await self.pipeline.process_candidates(list(candidates[start:start + size]), summary=summary)
+                results.extend(outcome.results)
         return MediaBatchOutcome(
             candidates=tuple(candidates),
-            results=tuple(outcome.results),
+            results=tuple(results),
             pipeline_summary={
                 key: int(value)
                 for key, value in summary.to_dict().items()
@@ -110,6 +115,8 @@ class DiscoveryCoordinator:
         novelty_provider: NoveltyProvider | None = None,
         request_budget: BlueskyRequestBudget | None = None,
         worker_id: str = "artsearch-discovery",
+        expansion_seed_dids: set[str] | None = None,
+        progress: ProgressReporter | None = None,
     ) -> None:
         self.config = config
         self.repository = repository
@@ -120,6 +127,8 @@ class DiscoveryCoordinator:
         self.novelty_provider = novelty_provider or NeutralNoveltyProvider()
         self.request_budget = request_budget
         self.worker_id = worker_id
+        self.expansion_seed_dids = expansion_seed_dids
+        self.progress = progress or ProgressReporter()
         self._profiles: dict[str, CreatorView] = {}
         self._source_reliability: dict[str, float] = {}
         self._seen_dids: set[str] = set()
@@ -144,6 +153,9 @@ class DiscoveryCoordinator:
             await self._run_initial_sources(campaign_id, run_id, initial_sources, summary)
             if not self._request_budget_exhausted:
                 await self._drain_frontier(run_id, summary)
+        except WorkPaused:
+            self.repository.finish_campaign(campaign_id, CampaignState.CANCELLED, summary)
+            raise
         except BaseException:
             if self.request_budget is not None:
                 summary.api_requests = self.request_budget.used
@@ -177,6 +189,8 @@ class DiscoveryCoordinator:
                 except BlueskyRequestBudgetExceeded:
                     summary.budget_reached = 1
                     self._request_budget_exhausted = True
+                except WorkPaused:
+                    return
                 except (BlueskyAPIError, OSError, RuntimeError, ValueError) as exc:
                     summary.source_errors += 1
                     LOGGER.warning("discovery.source_failed source=%s error=%s", source.name, exc)
@@ -196,6 +210,7 @@ class DiscoveryCoordinator:
     ) -> None:
         consumed = 0
         async for suggestion in oracle.suggest(request):
+            self.progress.checkpoint()
             if consumed >= request.limit:
                 break
             consumed += 1
@@ -283,6 +298,10 @@ class DiscoveryCoordinator:
         )
         if inserted:
             summary.observations += 1
+        self.progress.emit("discovering", "Checking discovered artist identities and eligibility.",
+                           actor=profile.handle or profile.did,
+                           increments={"unique_artists": int(not is_duplicate_account_id),
+                                       "duplicate_artists": int(is_duplicate_account_id)})
 
         if safety == SafetyState.BLOCKED:
             self.repository.add_exclusion(
@@ -340,6 +359,7 @@ class DiscoveryCoordinator:
     ) -> None:
         remaining = self.config.crawl.max_tasks_per_run
         while remaining > 0:
+            self.progress.checkpoint()
             batch_size = min(self.config.crawl.concurrency, remaining)
             tasks = self._claim_frontier_batch(batch_size)
             if not tasks:
@@ -347,6 +367,9 @@ class DiscoveryCoordinator:
             summary.tasks_claimed += len(tasks)
             remaining -= len(tasks)
             await asyncio.gather(*(self._execute_task(task, run_id, summary) for task in tasks))
+            self.progress.emit("discovery_batch_done", "Discovery task batch checkpointed.",
+                               increments={"tasks_settled": len(tasks)})
+            self.progress.checkpoint()
             if self._request_budget_exhausted:
                 return
         summary.budget_reached = 1
@@ -362,6 +385,7 @@ class DiscoveryCoordinator:
                     limit=exploitation,
                     lease_seconds=self.config.crawl.task_lease_seconds,
                     prefer_high_priority=True,
+                    expansion_seed_dids=self.expansion_seed_dids,
                 )
             )
         if exploration:
@@ -371,6 +395,7 @@ class DiscoveryCoordinator:
                     limit=exploration,
                     lease_seconds=self.config.crawl.task_lease_seconds,
                     prefer_high_priority=False,
+                    expansion_seed_dids=self.expansion_seed_dids,
                 )
             )
         if len(tasks) < batch_size:
@@ -380,6 +405,7 @@ class DiscoveryCoordinator:
                     limit=batch_size - len(tasks),
                     lease_seconds=self.config.crawl.task_lease_seconds,
                     prefer_high_priority=True,
+                    expansion_seed_dids=self.expansion_seed_dids,
                 )
             )
         return tasks
@@ -413,6 +439,9 @@ class DiscoveryCoordinator:
                 )
             else:
                 raise ValueError(f"unsupported frontier action: {task.action.value}")
+        except WorkPaused:
+            self.repository.release_task(task.task_id, self.worker_id)
+            return
         except BlueskyRequestBudgetExceeded as exc:
             status = self.repository.fail_task(
                 task.task_id,
@@ -453,7 +482,8 @@ class DiscoveryCoordinator:
                 exc,
             )
             return
-        self.repository.complete_task(task.task_id, self.worker_id)
+        if not self.repository.complete_task(task.task_id, self.worker_id):
+            raise RuntimeError("Discovery task ownership was lost; stopping this worker.")
         summary.tasks_completed += 1
 
     async def _sample_creator(
@@ -464,6 +494,7 @@ class DiscoveryCoordinator:
         summary: DiscoveryRunSummary,
     ) -> None:
         did = str(task.payload.get("did", ""))
+        self.progress.emit("qualifying_artist", "Sampling posts to qualify an art account.", actor=did)
         if not did:
             raise ValueError("sample task is missing creator DID")
         if self.repository.is_excluded("creator", did, scope="discovery"):
@@ -639,6 +670,8 @@ class DiscoveryCoordinator:
         parent_task_id: uuid.UUID | None,
     ) -> None:
         if depth >= self.config.crawl.max_depth:
+            return
+        if self.expansion_seed_dids is not None and did not in self.expansion_seed_dids:
             return
         entity_id = graph_entity_id(GraphEntityType.CREATOR, did)
         common = {

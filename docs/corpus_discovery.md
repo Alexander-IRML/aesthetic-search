@@ -162,15 +162,97 @@ The scheduler passes these explicit DAG controls:
 The local model-operations application has a **Discovery** tab for campaign,
 frontier, source-yield, state, safety, and coverage metrics. Its corpus map derives
 artist and post keys from canonical SQLite records, overlays PostgreSQL creator
-relationships, and includes bounded background controls to refresh missing posts or
-expand one to three graph steps from rotating existing-corpus seeds. The displayed
+relationships, and includes **Resume** and **Pause** controls for continuous curation. The displayed
 post keys are compact hashes; the canonical AT URIs are not duplicated into a new
 store. Job state and logs live under ignored `data/control/` paths.
+
+### Continuous Curation
+
+Open the desktop dashboard, select **Discovery**, and press **Resume**. The loop:
+
+1. Selects the deepest eligible artists that have not yet been expanded, plus up
+   to 20 previously expanded artists, oldest expansion first. Each selected artist
+   gets one bounded job. Existing corpus artists and qualified discovered artists
+   are eligible; blocked, deferred, rejected, and review-only creators are held out.
+2. Expands just those seed neighborhoods. New accounts retain their true graph
+   depth and pass normal profile safety and SigLIP media qualification. The existing
+   lifetime cap of 25 distinct child DIDs per parent still applies, including revisits.
+3. After every 100 newly discovered DIDs, suspends expansion and checks **every
+   current eligible artist's latest five own posts**. The scan includes text-only
+   posts; it excludes reposts and pinned feed entries. Every image attachment in
+   those five posts is considered. Decisions and successful imports are checked by
+   candidate ID plus post CID, so edited posts and failed imports remain retryable.
+4. Resumes pending expansion, then plans another round. Discovery counts carry over
+   across rounds, pauses, and restarts. Duplicate accounts and seed registration do
+   not advance the counter. The threshold is checked between bounded artist jobs;
+   any overshoot carries into the next 100-discovery interval.
+
+An artist that has already reached the 25-child cap cannot add further children
+on a revisit. When fewer than 20 eligible previously expanded artists exist, the
+loop uses all of them. It waits 60 seconds between rounds and 300 seconds when no
+eligible nodes are available. These defaults and per-job request/media/task limits
+are explicit in `[curation]` in `configs/discovery.default.toml`.
+
+**Resume** is immediately disabled while its command is pending. Commands carry
+UUIDs, so replaying a request does not start another run or undo a later Pause.
+The local API acknowledges the command before the independently supervised worker
+begins collection. Desired state and observed state are separate.
+
+**Pause** stops at a safe page/model-batch boundary and retains the current artist
+for replay. Already committed batches stay committed. Discovery tasks return to the
+frontier without consuming failure attempts. A currently executing model operation
+must finish before acknowledging pause; it is not safe to interrupt arbitrary writes.
+
+Closing the browser or dashboard server does **not** stop collection. Use Pause and
+wait for Paused before shutting down WSL. Reopening the dashboard reconnects to the
+same worker. After an actual worker/WSL crash, Resume replays saved work. File locks
+prevent duplicate local writers, including a child still finishing after supervisor
+failure. Each discovery job has a unique worker ID and a lease longer than its hard
+job timeout; superseded control workers cannot overwrite newer operation records.
+
+The supervisor writes local heartbeats once a second to
+`data/control/operations.sqlite3`, along with desired state, command acknowledgments,
+and the latest bounded status. The 500 most recent activity events are retained.
+Pipeline subprocesses overwrite bounded `progress.json` snapshots in their job
+directories. These contain counts and phases, not image bytes, post text, or secrets.
+No new hosted service, paid dependency, or cloud heartbeat queries are introduced.
+
+The dashboard polls this local status even while idle, separates connection loss from
+worker failure, and warns about stale heartbeats and a lack of stage progress. Graph
+refresh is separate and at most once a minute during normal polling, not every status
+poll. Progress covers API requests/retries, post checks, model loading, downloads,
+classification, and local commits. Current-job counters are explicitly not corpus
+totals or proof of downstream publication.
+
+Defaults also reserve 2 GB of local disk, pause after a six-hour session, and enforce
+a one-hour hard deadline per child job. These are configured in `[curation]`.
+The pipeline remains bounded by source/task/media quotas and one model owner.
+
+An individual source/item failure is recorded as a partial job so other artists can
+continue. Three consecutive partial jobs stop the loop for inspection; setup,
+database, disk, or unexpected subprocess failures stop it immediately. Correct the
+cause and press Resume to retry. The scan fails visibly if its page cap is
+exhausted before finding five own posts or the end of the feed. Review and reject
+decisions remain settled evidence, while errors and failed ACCEPT materialization
+are retryable. No PostgreSQL migration is required; the local control SQLite tables
+are created automatically. Checkpoints and logs stay in ignored `data/control/`.
+
+These jobs ingest accepted images into the existing local corpus. The configured
+publication/embedding jobs still handle R2, CLIP/CSD, PostgreSQL, and the serving
+index; pressing Resume does not replace those downstream stages.
 
 Under **Review & feedback**, the **Creator discovery** workspace shows score
 components, source observations, and sampled media. Human decisions are approve,
 defer, reject, or block; block also writes an exclusion and cancels pending work for
 that creator.
+
+The separate **Corpus learning** workspace records completed batch usefulness and
+pair preferences. The continuous loop logs decision-time choices and outcomes;
+default shadow mode preserves its existing ordering. A small local reward model can
+be evaluated on later, disjoint artists, then explicitly promoted into a bounded
+expansion-only canary. It cannot override eligibility or SigLIP rules. See
+[human-guided acquisition](corpus_acquisition_learning.md) for configuration,
+evaluation caveats, and rollback. This is a contextual-bandit foundation, not SAC.
 
 ## Failure And Removal Semantics
 

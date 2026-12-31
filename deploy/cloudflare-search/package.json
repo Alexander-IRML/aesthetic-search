@@ -7,6 +7,7 @@
     "node": ">=20"
   },
   "scripts": {
+    "test": "node --test tests/*.test.mjs",
     "check": "npm run types && tsc --noEmit",
     "deploy": "wrangler deploy",
     "dev": "wrangler dev",
@@ -14,10 +15,12 @@
     "types": "wrangler types"
   },
   "dependencies": {
-    "@cloudflare/containers": "0.3.7"
+    "@cloudflare/containers": "0.3.7",
+    "@neondatabase/serverless": "1.0.2"
   },
   "devDependencies": {
     "@types/node": "^22.0.0",
+    "esbuild": "0.28.1",
     "typescript": "5.9.2",
     "wrangler": "4.124.0"
   }
